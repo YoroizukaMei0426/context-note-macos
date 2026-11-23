@@ -22,6 +22,28 @@ struct RuleSettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                Toggle("每天定时显示便签", isOn: $store.dailyReminderEnabled)
+                    .font(.caption)
+                if store.dailyReminderEnabled {
+                    DatePicker("显示时间", selection: Binding(
+                        get: { store.dailyReminderTime },
+                        set: { store.setDailyReminderTime($0) }
+                    ), displayedComponents: .hourAndMinute)
+                    .font(.caption)
+                    Text("到点直接显示便签；若电脑当时未开启，会在当天首次开机或唤醒时补发。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    if let message = store.dailyReminderLauncherMessage {
+                        Text(message)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let message = store.dailyReminderFallbackMessage {
+                        Text(message)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
                 Picker("任务完成后", selection: $store.completionBehavior) {
                     ForEach(CompletionBehavior.allCases, id: \.self) { behavior in
                         Text(behavior.title).tag(behavior)

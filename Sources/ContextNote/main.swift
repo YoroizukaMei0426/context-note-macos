@@ -1,10 +1,16 @@
 import AppKit
 import CoreGraphics
 import SwiftUI
+import UserNotifications
 
 private final class NotePanel: NSPanel {
     var handleLockedUndo: ((Bool) -> Bool)?
     override var canBecomeKey: Bool { true }
+
+    // A fast second click in the custom drag strip can otherwise be treated like
+    // a macOS title-bar double click and zoom the note to the whole visible screen.
+    override func performZoom(_ sender: Any?) {}
+    override func zoom(_ sender: Any?) {}
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -24,6 +30,45 @@ private final class NotePanel: NSPanel {
     }
 }
 
+private final class AppDockHandlePanel: NSPanel {
+    var onClick: (() -> Void)?
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            onClick?()
+            return
+        }
+        super.sendEvent(event)
+    }
+}
+
+private struct AppDockHandleView: View {
+    let expansionDirection: EdgeDockSide
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(.black.opacity(0.58))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(.white.opacity(0.32))
+                }
+            Image(systemName: expansionDirection == .left ? "chevron.left" : "chevron.right")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white.opacity(0.94))
+        }
+        .padding(2)
+        .accessibilityLabel("展开便签")
+    }
+}
+
+private struct AppWindowAnchor {
+    let frame: NSRect
+    let screen: NSScreen
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let store = NoteStore()
@@ -32,9 +77,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var statusItem: NSStatusItem?
     private var noteVisibilityMenuItem: NSMenuItem?
     private var visibilityTask: Task<Void, Never>?
+    private var dailyReminderTimer: Timer?
+    private var dailyReminderActivity: NSObjectProtocol?
+    private var fallbackReminderTask: Task<Void, Never>?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var globalMouseMonitor: Any?
+    private var dockTrackingTimer: Timer?
+    private var dockHandleWindow: AppDockHandlePanel?
     private var hiddenForFullscreen = true
     private var hiddenByUser = false
+    private var edgeDockEligible = false
+    private var edgeDockExpanded = false
+    private var edgeDockApp: NSRunningApplication?
+    private var contextApp: NSRunningApplication?
+    private var dockHandleDirection: EdgeDockSide?
+    private var expandedEdgeDockFrame: NSRect?
+    private var changingEdgeDockFrame = false
+    private let dockHandleSize = NSSize(width: 34, height: 74)
+    private let dockGap: CGFloat = 6
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMenu()
@@ -65,13 +125,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.minSize = NSSize(width: 240, height: 200)
         panel.isMovableByWindowBackground = false
         window = panel
+        dockHandleWindow = makeDockHandleWindow()
         store.panelWindow = panel
         store.updateBackgroundDecodeLimit(for: panel)
         panel.contentView = NSHostingView(rootView: NoteView(store: store))
         panel.delegate = self
+        store.save(frame: startFrame)
         store.windowBehaviorChanged = { [weak self] in self?.refreshFullscreenVisibility() }
         store.statusItemVisibilityChanged = { [weak self] in self?.updateStatusItemVisibility() }
-        store.noteHiddenByUser = { [weak self] in self?.hiddenByUser = true }
+        store.noteHiddenByUser = { [weak self] in
+            self?.hiddenByUser = true
+            self?.dockHandleWindow?.orderOut(nil)
+        }
+        store.dailyReminderChanged = { [weak self] in self?.scheduleDailyReminder() }
         let pressureSource = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
             queue: .main
@@ -81,9 +147,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         pressureSource.resume()
         memoryPressureSource = pressureSource
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.collapseExpandedEdgeDockIfNeeded()
+            }
+        }
         // Polling the pointer works even while this nonactivating panel is not the frontmost app.
         hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.updateHover() }
+        }
+        dockTrackingTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.updateDockHandlePosition() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
@@ -97,8 +173,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             name: NSWorkspace.activeSpaceDidChangeNotification,
             object: nil
         )
-        store.refreshForFrontmostApp()
-        refreshFullscreenVisibility()
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(systemDidWake(_:)),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        let ownProcessID = ProcessInfo.processInfo.processIdentifier
+        let initialApp = externalFrontmostApplication() ??
+            topmostVisibleApplication(excluding: [ownProcessID])
+        if let initialApp {
+            synchronizeAppContext(with: initialApp, force: true)
+        } else {
+            showExplicitNoteWithoutAppWindow()
+        }
+        deliverDailyReminderIfDue()
+        scheduleDailyReminder()
     }
 
     private func updateHover() {
@@ -110,6 +200,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     @objc private func frontmostAppChanged(_ notification: Notification) {
         let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+        guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+        contextApp = app
         store.handleActivatedApp(app)
         scheduleFullscreenVisibilityRefresh()
     }
@@ -117,6 +209,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func activeSpaceChanged(_ notification: Notification) {
         // The new Space's windows may not be listed until its transition completes.
         scheduleFullscreenVisibilityRefresh()
+    }
+
+    @objc private func systemDidWake(_ notification: Notification) {
+        deliverDailyReminderIfDue()
+        scheduleDailyReminder()
     }
 
     private func scheduleFullscreenVisibilityRefresh() {
@@ -128,11 +225,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
+    private func makeDockHandleWindow() -> AppDockHandlePanel {
+        let handle = AppDockHandlePanel(
+            contentRect: NSRect(origin: .zero, size: dockHandleSize),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        handle.title = "展开情境便签"
+        handle.isOpaque = false
+        handle.backgroundColor = .clear
+        handle.hasShadow = true
+        handle.isFloatingPanel = true
+        handle.hidesOnDeactivate = false
+        handle.becomesKeyOnlyIfNeeded = true
+        handle.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications,
+                                     .fullScreenAuxiliary, .stationary]
+        handle.onClick = { [weak self] in self?.revealDockedNote() }
+        return handle
+    }
+
     private func refreshFullscreenVisibility() {
-        let app = NSWorkspace.shared.frontmostApplication
-        let fullscreen = isFullscreen(app)
+        applyWindowBehavior(for: activeContextApplication())
+    }
+
+    private func externalFrontmostApplication() -> NSRunningApplication? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return nil }
+        return app
+    }
+
+    private func activeContextApplication() -> NSRunningApplication? {
+        guard let frontmostApp = externalFrontmostApplication() else { return contextApp }
+        guard let contextApp,
+              contextApp.processIdentifier != frontmostApp.processIdentifier,
+              appWindowAnchor(for: frontmostApp) == nil,
+              appWindowAnchor(for: contextApp) != nil else { return frontmostApp }
+        // A minimized App can remain NSWorkspace's frontmost application briefly.
+        // Keep following the visible window behind it until that App has a window again.
+        return contextApp
+    }
+
+    private func synchronizeAppContext(with app: NSRunningApplication? = nil,
+                                       force: Bool = false) {
+        guard let app = app ?? activeContextApplication() else { return }
+        let appChanged = contextApp?.processIdentifier != app.processIdentifier
+        let shouldDock = !store.alwaysOnTop &&
+            store.hasEnabledAssociation(for: app.bundleIdentifier) &&
+            appWindowAnchor(for: app) != nil
+        let dockingIsOutOfSync = shouldDock
+            ? (!edgeDockEligible || edgeDockApp?.processIdentifier != app.processIdentifier)
+            : edgeDockEligible
+        guard force || appChanged || dockingIsOutOfSync else { return }
+
+        contextApp = app
+        if force || appChanged { store.handleActivatedApp(app) }
+        applyWindowBehavior(for: app)
+    }
+
+    private func applyWindowBehavior(for app: NSRunningApplication?) {
+        let anchor = appWindowAnchor(for: app)
+        let fullscreen = anchor.map(isFullscreen) ?? false
         let policy = store.showInFullscreen(for: app?.bundleIdentifier)
         let shouldHide = fullscreen && !policy
+        let shouldUseEdgeDock = !shouldHide && !store.alwaysOnTop &&
+            store.hasEnabledAssociation(for: app?.bundleIdentifier)
         // Follow regular desktops only when requested; a visible full-screen note
         // still joins that App's Space under its separate per-App policy.
         var behavior: NSWindow.CollectionBehavior = [.canJoinAllApplications,
@@ -141,46 +298,314 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             behavior.insert(.canJoinAllSpaces)
         }
         if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
+        if dockHandleWindow?.collectionBehavior != behavior {
+            dockHandleWindow?.collectionBehavior = behavior
+        }
         // The full-screen display choice takes priority over normal desktop stacking.
         let level: NSWindow.Level = fullscreen && policy ? .screenSaver :
-            (store.alwaysOnTop ? .floating : .normal)
+            ((store.alwaysOnTop || shouldUseEdgeDock) ? .floating : .normal)
         if window.level != level { window.level = level }
-        guard shouldHide != hiddenForFullscreen else { return }
+        if dockHandleWindow?.level != level { dockHandleWindow?.level = level }
+
         hiddenForFullscreen = shouldHide
         if shouldHide {
+            disableAppDocking(showRestoredWindow: false)
             store.suspendBackgroundRendering()
             window.orderOut(nil)
-        } else if !hiddenByUser {
+            dockHandleWindow?.orderOut(nil)
+            return
+        }
+
+        updateAppDocking(eligible: shouldUseEdgeDock, app: app, anchor: anchor)
+        guard !hiddenByUser else {
+            window.orderOut(nil)
+            dockHandleWindow?.orderOut(nil)
+            return
+        }
+
+        if edgeDockEligible && !edgeDockExpanded {
+            collapseDockedNote(anchor: anchor)
+        } else {
             store.resumeBackgroundRendering()
-            window.orderFrontRegardless()
+            dockHandleWindow?.orderOut(nil)
+            if !window.isVisible {
+                if store.alwaysOnTop {
+                    window.orderFrontRegardless()
+                } else {
+                    window.orderFront(nil)
+                }
+            }
         }
     }
 
-    private func isFullscreen(_ app: NSRunningApplication?) -> Bool {
-        guard let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return false }
-        let displays: [CGRect] = NSScreen.screens.compactMap { screen in
-            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-            return CGDisplayBounds(CGDirectDisplayID(number.uint32Value))
+    private func updateAppDocking(eligible: Bool, app: NSRunningApplication?,
+                                  anchor: AppWindowAnchor?) {
+        guard eligible else {
+            disableAppDocking(showRestoredWindow: !hiddenByUser)
+            return
         }
-        guard !displays.isEmpty,
+
+        let appChanged = edgeDockApp?.processIdentifier != app?.processIdentifier
+        if !edgeDockEligible, expandedEdgeDockFrame == nil || window.isVisible {
+            expandedEdgeDockFrame = window.frame
+        }
+        edgeDockEligible = eligible
+        edgeDockApp = app
+        if appChanged {
+            edgeDockExpanded = false
+        }
+    }
+
+    private func disableAppDocking(showRestoredWindow: Bool) {
+        let wasDocking = edgeDockEligible
+        edgeDockEligible = false
+        edgeDockExpanded = false
+        edgeDockApp = nil
+        dockHandleWindow?.orderOut(nil)
+        store.setEdgeDockSide(nil)
+
+        if wasDocking, let frame = expandedEdgeDockFrame {
+            changingEdgeDockFrame = true
+            window.setFrame(frame, display: true)
+            changingEdgeDockFrame = false
+        }
+        guard showRestoredWindow, !hiddenForFullscreen else { return }
+        store.resumeBackgroundRendering()
+        if store.alwaysOnTop {
+            window.orderFrontRegardless()
+        } else {
+            window.orderFront(nil)
+        }
+    }
+
+    private func collapseDockedNote(anchor: AppWindowAnchor?) {
+        guard edgeDockEligible, !edgeDockExpanded, !hiddenByUser else { return }
+        window.orderOut(nil)
+        store.suspendBackgroundRendering()
+        guard let anchor else {
+            store.setEdgeDockSide(nil)
+            dockHandleWindow?.orderOut(nil)
+            return
+        }
+
+        let side = preferredDockSide(for: anchor)
+        configureDockHandle(for: side, anchor: anchor)
+        positionDockHandle(for: anchor, side: side)
+        store.setEdgeDockSide(side)
+        dockHandleWindow?.orderFrontRegardless()
+    }
+
+    private func revealDockedNote() {
+        guard edgeDockEligible else { return }
+        let anchor = appWindowAnchor(for: edgeDockApp)
+        let side = store.edgeDockSide ?? anchor.map { preferredDockSide(for: $0) } ?? .right
+        let baseFrame = expandedEdgeDockFrame ?? store.restoredFrame() ?? window.frame
+        let targetFrame = anchor.map { expandedDockFrame(base: baseFrame, anchor: $0, side: side) }
+            ?? baseFrame
+
+        edgeDockExpanded = true
+        dockHandleWindow?.orderOut(nil)
+        store.setEdgeDockSide(nil)
+        store.resumeBackgroundRendering()
+        changingEdgeDockFrame = true
+        window.setFrame(targetFrame, display: true)
+        changingEdgeDockFrame = false
+        window.orderFrontRegardless()
+    }
+
+    private func collapseExpandedEdgeDockIfNeeded() {
+        guard edgeDockEligible, edgeDockExpanded, !hiddenByUser,
+              store.hasEnabledAssociation(for: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
+              !store.showingAppearance, !store.showingSettings else { return }
+        edgeDockExpanded = false
+        let app = NSWorkspace.shared.frontmostApplication
+        edgeDockApp = app
+        collapseDockedNote(anchor: appWindowAnchor(for: app))
+    }
+
+    private func updateDockHandlePosition() {
+        synchronizeAppContext()
+        guard edgeDockEligible, !edgeDockExpanded, !hiddenByUser,
+              let app = edgeDockApp else { return }
+        guard let anchor = appWindowAnchor(for: app) else {
+            handleMissingDockedAppWindow(excluding: app.processIdentifier)
+            return
+        }
+        let side = preferredDockSide(for: anchor)
+        configureDockHandle(for: side, anchor: anchor)
+        positionDockHandle(for: anchor, side: side)
+        store.setEdgeDockSide(side)
+        if dockHandleWindow?.isVisible != true { dockHandleWindow?.orderFrontRegardless() }
+    }
+
+    private func handleMissingDockedAppWindow(excluding processID: pid_t) {
+        dockHandleWindow?.orderOut(nil)
+        store.setEdgeDockSide(nil)
+
+        if let appBehind = topmostVisibleApplication(excluding: [processID]) {
+            contextApp = appBehind
+            store.handleActivatedApp(appBehind)
+            applyWindowBehavior(for: appBehind)
+        } else {
+            showExplicitNoteWithoutAppWindow()
+        }
+    }
+
+    private func topmostVisibleApplication(excluding processIDs: Set<pid_t>) -> NSRunningApplication? {
+        guard let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]] else { return nil }
+        let ownProcessID = ProcessInfo.processInfo.processIdentifier
+        for info in windows {
+            guard let ownerNumber = info[kCGWindowOwnerPID as String] as? NSNumber,
+                  (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+                  let bounds = info[kCGWindowBounds as String] as? [String: Any],
+                  let width = (bounds["Width"] as? NSNumber)?.doubleValue,
+                  let height = (bounds["Height"] as? NSNumber)?.doubleValue,
+                  width >= 160, height >= 120 else { continue }
+            let ownerPID = ownerNumber.int32Value
+            guard ownerPID != ownProcessID, !processIDs.contains(ownerPID),
+                  let app = NSRunningApplication(processIdentifier: ownerPID),
+                  app.bundleIdentifier != nil else { continue }
+            return app
+        }
+        return nil
+    }
+
+    private func showExplicitNoteWithoutAppWindow() {
+        hiddenForFullscreen = false
+        disableAppDocking(showRestoredWindow: false)
+        guard !hiddenByUser else { return }
+        store.resumeBackgroundRendering()
+        window.level = store.alwaysOnTop ? .floating : .normal
+        window.orderFrontRegardless()
+    }
+
+    private func preferredDockSide(for anchor: AppWindowAnchor) -> EdgeDockSide {
+        let bounds = anchor.screen.visibleFrame
+        let leftSpace = max(0, anchor.frame.minX - bounds.minX)
+        let rightSpace = max(0, bounds.maxX - anchor.frame.maxX)
+        if let current = store.edgeDockSide {
+            let currentSpace = current == .left ? leftSpace : rightSpace
+            let otherSpace = current == .left ? rightSpace : leftSpace
+            if otherSpace < currentSpace + 80 { return current }
+        }
+        return leftSpace > rightSpace ? .left : .right
+    }
+
+    private func configureDockHandle(for side: EdgeDockSide, anchor: AppWindowAnchor) {
+        guard let handle = dockHandleWindow else { return }
+        let direction = dockExpansionDirection(for: anchor, side: side)
+        guard handle.contentView == nil || dockHandleDirection != direction else { return }
+        dockHandleDirection = direction
+        handle.contentView = NSHostingView(
+            rootView: AppDockHandleView(expansionDirection: direction)
+        )
+    }
+
+    private func dockExpansionDirection(for anchor: AppWindowAnchor,
+                                        side: EdgeDockSide) -> EdgeDockSide {
+        let visible = anchor.screen.visibleFrame
+        let noteWidth = min((expandedEdgeDockFrame ?? window.frame).width,
+                            visible.width - 12)
+        let outsideSpace = side == .left
+            ? anchor.frame.minX - visible.minX
+            : visible.maxX - anchor.frame.maxX
+        return outsideSpace >= noteWidth + dockGap ? side :
+            (side == .left ? .right : .left)
+    }
+
+    private func positionDockHandle(for anchor: AppWindowAnchor, side: EdgeDockSide) {
+        guard let handle = dockHandleWindow else { return }
+        let visible = anchor.screen.visibleFrame
+        let outsideSpace = side == .left
+            ? anchor.frame.minX - visible.minX
+            : visible.maxX - anchor.frame.maxX
+        let x: CGFloat
+        if side == .left {
+            x = outsideSpace >= dockHandleSize.width + 2
+                ? anchor.frame.minX - dockHandleSize.width - 2
+                : max(visible.minX, anchor.frame.minX)
+        } else {
+            x = outsideSpace >= dockHandleSize.width + 2
+                ? anchor.frame.maxX + 2
+                : min(visible.maxX - dockHandleSize.width,
+                      anchor.frame.maxX - dockHandleSize.width)
+        }
+        let y = min(max(anchor.frame.midY - dockHandleSize.height / 2, visible.minY),
+                    max(visible.minY, visible.maxY - dockHandleSize.height))
+        handle.setFrame(NSRect(x: x, y: y, width: dockHandleSize.width,
+                               height: dockHandleSize.height), display: true)
+    }
+
+    private func expandedDockFrame(base: NSRect, anchor: AppWindowAnchor,
+                                   side: EdgeDockSide) -> NSRect {
+        let visible = anchor.screen.visibleFrame
+        let width = min(base.width, visible.width - 12)
+        let height = min(base.height, visible.height - 12)
+        let outsideSpace = side == .left
+            ? anchor.frame.minX - visible.minX
+            : visible.maxX - anchor.frame.maxX
+        let x: CGFloat
+        if side == .left, outsideSpace >= width + dockGap {
+            x = anchor.frame.minX - width - dockGap
+        } else if side == .right, outsideSpace >= width + dockGap {
+            x = anchor.frame.maxX + dockGap
+        } else {
+            x = side == .left ? visible.minX : visible.maxX - width
+        }
+        let y = min(max(anchor.frame.midY - height / 2, visible.minY),
+                    max(visible.minY, visible.maxY - height))
+        return NSRect(x: x, y: y, width: width, height: height)
+    }
+
+    private func appWindowAnchor(for app: NSRunningApplication?) -> AppWindowAnchor? {
+        guard let app, app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
               let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
-                                                       kCGNullWindowID) as? [[String: Any]] else { return false }
-        return windows.contains { info in
+                                                       kCGNullWindowID) as? [[String: Any]] else { return nil }
+
+        let candidates: [CGRect] = windows.compactMap { info in
             guard (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == app.processIdentifier,
                   (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
                   let bounds = info[kCGWindowBounds as String] as? [String: Any],
                   let x = (bounds["X"] as? NSNumber)?.doubleValue,
                   let y = (bounds["Y"] as? NSNumber)?.doubleValue,
                   let width = (bounds["Width"] as? NSNumber)?.doubleValue,
-                  let height = (bounds["Height"] as? NSNumber)?.doubleValue else { return false }
-            let windowFrame = CGRect(x: x, y: y, width: width, height: height)
-            return displays.contains { display in
-                let intersection = windowFrame.intersection(display)
-                return !intersection.isNull &&
-                    intersection.width / display.width >= 0.95 &&
-                    intersection.height / display.height >= 0.90
-            }
+                  let height = (bounds["Height"] as? NSNumber)?.doubleValue,
+                  width >= 160, height >= 120 else { return nil }
+            return CGRect(x: x, y: y, width: width, height: height)
         }
+        guard let cgFrame = candidates.max(by: { $0.width * $0.height < $1.width * $1.height }) else {
+            return nil
+        }
+
+        let mappings = NSScreen.screens.compactMap { screen -> (NSScreen, CGRect)? in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
+                return nil
+            }
+            return (screen, CGDisplayBounds(CGDirectDisplayID(number.uint32Value)))
+        }
+        guard let (screen, displayFrame) = mappings.max(by: {
+            $0.1.intersection(cgFrame).width * $0.1.intersection(cgFrame).height <
+                $1.1.intersection(cgFrame).width * $1.1.intersection(cgFrame).height
+        }), !displayFrame.intersection(cgFrame).isNull else { return nil }
+
+        let localX = cgFrame.minX - displayFrame.minX
+        let localY = cgFrame.minY - displayFrame.minY
+        let appKitFrame = NSRect(
+            x: screen.frame.minX + localX,
+            y: screen.frame.maxY - localY - cgFrame.height,
+            width: cgFrame.width,
+            height: cgFrame.height
+        )
+        return AppWindowAnchor(frame: appKitFrame, screen: screen)
+    }
+
+    private func isFullscreen(_ anchor: AppWindowAnchor) -> Bool {
+        let display = anchor.screen.frame
+        let intersection = anchor.frame.intersection(display)
+        return !intersection.isNull &&
+            intersection.width / display.width >= 0.95 &&
+            intersection.height / display.height >= 0.90
     }
 
     private func installMenu() {
@@ -265,32 +690,147 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === statusItem?.menu else { return }
-        noteVisibilityMenuItem?.title = window.isVisible ? "隐藏便签" : "显示便签"
+        noteVisibilityMenuItem?.title = noteIsVisible ? "隐藏便签" : "显示便签"
     }
 
     @objc private func toggleNoteVisibility(_ sender: Any?) {
-        if window.isVisible {
+        if noteIsVisible {
             store.hideNote()
         } else {
             showNote(sender)
         }
     }
 
+    private var noteIsVisible: Bool {
+        window.isVisible || dockHandleWindow?.isVisible == true
+    }
+
     @objc private func showNote(_ sender: Any?) {
         hiddenByUser = false
         store.resumeBackgroundRendering()
-        window.orderFrontRegardless()
+        if edgeDockEligible {
+            revealDockedNote()
+        } else {
+            window.orderFrontRegardless()
+        }
+    }
+
+    private func scheduleDailyReminder() {
+        updateDailyReminderActivity()
+        dailyReminderTimer?.invalidate()
+        dailyReminderTimer = nil
+        guard store.dailyReminderEnabled else {
+            updateSystemFallbackReminders(startingAt: nil)
+            return
+        }
+
+        var components = DateComponents()
+        components.hour = store.dailyReminderMinuteOfDay / 60
+        components.minute = store.dailyReminderMinuteOfDay % 60
+        components.second = 0
+        guard let fireDate = Calendar.current.nextDate(
+            after: Date(),
+            matching: components,
+            matchingPolicy: .nextTime,
+            direction: .forward
+        ) else { return }
+        updateSystemFallbackReminders(startingAt: fireDate)
+
+        let timer = Timer(fireAt: fireDate, interval: 0, target: self,
+                          selector: #selector(handleDailyReminder(_:)),
+                          userInfo: nil, repeats: false)
+        RunLoop.main.add(timer, forMode: .common)
+        dailyReminderTimer = timer
+    }
+
+    private func updateSystemFallbackReminders(startingAt fireDate: Date?) {
+        let center = UNUserNotificationCenter.current()
+        let identifiers = (0..<30).map { "contextnote.daily-reminder.\($0)" }
+        fallbackReminderTask?.cancel()
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        guard let fireDate else {
+            store.dailyReminderFallbackMessage = nil
+            return
+        }
+
+        fallbackReminderTask = Task { [weak self] in
+            do {
+                let allowed = try await center.requestAuthorization(options: [.alert, .sound])
+                guard !Task.isCancelled, let self,
+                      self.store.dailyReminderEnabled else { return }
+                guard allowed else {
+                    self.store.dailyReminderFallbackMessage = "需要允许通知，才能在 App 不运行时继续提醒"
+                    return
+                }
+
+                let calendar = Calendar.current
+                for dayOffset in 0..<30 {
+                    guard !Task.isCancelled,
+                          let reminderDate = calendar.date(byAdding: .day,
+                                                           value: dayOffset,
+                                                           to: fireDate),
+                          let fallbackDate = calendar.date(byAdding: .minute,
+                                                           value: 5,
+                                                           to: reminderDate) else { continue }
+                    let content = UNMutableNotificationContent()
+                    content.title = "情境便签"
+                    content.body = "今天的便签还没有出现，点一下看看今天的计划。"
+                    content.sound = .default
+                    let dateComponents = calendar.dateComponents(
+                        [.year, .month, .day, .hour, .minute],
+                        from: fallbackDate
+                    )
+                    let request = UNNotificationRequest(
+                        identifier: identifiers[dayOffset],
+                        content: content,
+                        trigger: UNCalendarNotificationTrigger(
+                            dateMatching: dateComponents,
+                            repeats: false
+                        )
+                    )
+                    try await center.add(request)
+                }
+                self.store.dailyReminderFallbackMessage = nil
+            } catch {
+                self?.store.dailyReminderFallbackMessage = "系统通知当前已关闭，需要在系统设置中允许"
+            }
+        }
+    }
+
+    @objc private func handleDailyReminder(_ timer: Timer) {
+        guard store.dailyReminderEnabled else { return }
+        deliverDailyReminderIfDue()
+        scheduleDailyReminder()
+    }
+
+    private func deliverDailyReminderIfDue() {
+        guard store.dailyReminderIsDue() else { return }
+        store.markDailyReminderDelivered()
+        showNote(nil)
+    }
+
+    private func updateDailyReminderActivity() {
+        if store.dailyReminderEnabled {
+            guard dailyReminderActivity == nil else { return }
+            dailyReminderActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.automaticTerminationDisabled, .suddenTerminationDisabled],
+                reason: "等待每日提醒"
+            )
+        } else if let activity = dailyReminderActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            dailyReminderActivity = nil
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag { showNote(nil) }
+        if !window.isVisible { showNote(nil) }
         return true
     }
 
     @objc private func quit(_ sender: Any?) { NSApp.terminate(nil) }
 
     @objc private func showSettings(_ sender: Any?) {
-        hiddenByUser = false
+        showNote(sender)
         store.showingSettings = true
         window.makeKeyAndOrderFront(nil)
     }
@@ -319,10 +859,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if let window { store.updateBackgroundDecodeLimit(for: window) }
         persistFrame()
     }
-    func applicationWillTerminate(_ notification: Notification) { store.flushText() }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.flushText()
+        fallbackReminderTask?.cancel()
+        dockTrackingTimer?.invalidate()
+        dockTrackingTimer = nil
+        dockHandleWindow?.orderOut(nil)
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
+        }
+        if let activity = dailyReminderActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            dailyReminderActivity = nil
+        }
+    }
 
     private func persistFrame() {
-        guard let window else { return }
+        guard let window, !changingEdgeDockFrame, store.edgeDockSide == nil else { return }
+        if edgeDockEligible && edgeDockExpanded {
+            expandedEdgeDockFrame = window.frame
+        }
         store.save(frame: window.frame)
     }
 }

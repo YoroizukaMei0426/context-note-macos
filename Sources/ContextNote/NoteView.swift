@@ -321,6 +321,7 @@ private struct WindowDragArea: NSViewRepresentable {
         override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
         override var mouseDownCanMoveWindow: Bool { true }
         override func mouseDown(with event: NSEvent) {
+            guard event.clickCount == 1 else { return }
             window?.performDrag(with: event)
         }
     }

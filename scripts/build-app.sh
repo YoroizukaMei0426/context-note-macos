@@ -7,6 +7,8 @@ app="outputs/ContextNote.app"
 iconset="work/AppIcon.iconset"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$iconset"
 cp .build/release/ContextNote "$app/Contents/MacOS/ContextNote"
+mkdir -p "$app/Contents/Helpers"
+cp .build/release/ContextNoteReminderAgent "$app/Contents/Helpers/ContextNoteReminderAgent"
 
 # Build the standard multi-resolution macOS icon from the checked-in master.
 sips -s format png -z 16 16 Resources/AppIcon.jpg --out "$iconset/icon_16x16.png" >/dev/null
@@ -30,8 +32,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>ContextNote</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>1.0.2</string>
-<key>CFBundleVersion</key><string>3</string>
+<key>CFBundleShortVersionString</key><string>1.0.3</string>
+<key>CFBundleVersion</key><string>4</string>
 <key>NSHumanReadableCopyright</key><string>Copyright © 2026 ContextNote.</string>
 <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>

@@ -127,6 +127,13 @@ private struct BackupPreferences: Codable {
     var completionBehavior: String
     var ignoredSuggestionIDs: [String]
     var windowFrame: String?
+    var dailyReminderEnabled: Bool? = nil
+    var dailyReminderMinuteOfDay: Int? = nil
+}
+
+enum EdgeDockSide {
+    case left
+    case right
 }
 
 @MainActor
@@ -144,6 +151,9 @@ final class NoteStore: ObservableObject {
         static let appRules = "appRules"
         static let appRulesBackup = "appRulesBackup"
         static let windowFrame = "noteWindowFrame"
+        static let dailyReminderEnabled = "dailyReminderEnabled"
+        static let dailyReminderMinuteOfDay = "dailyReminderMinuteOfDay"
+        static let lastDailyReminderDelivery = "lastDailyReminderDelivery"
 
         // Keys used only when importing data from the original MVP.
         static let legacyText = "noteText"
@@ -155,12 +165,14 @@ final class NoteStore: ObservableObject {
     var windowBehaviorChanged: (() -> Void)?
     var statusItemVisibilityChanged: (() -> Void)?
     var noteHiddenByUser: (() -> Void)?
+    var dailyReminderChanged: (() -> Void)?
     var editorSnapshot: (() -> (UUID, String)?)?
     var clearTransientTaskUndo: (() -> Void)?
     var performTransientTaskUndo: (() -> Bool)?
     @Published var isHovering = false
     @Published var showingAppearance = false
     @Published var showingSettings = false
+    @Published private(set) var edgeDockSide: EdgeDockSide?
     @Published private(set) var backgroundRenderingSuspended = false
     @Published private(set) var backgroundRenderRevision = 0
     @Published var alwaysOnTop: Bool {
@@ -184,10 +196,29 @@ final class NoteStore: ObservableObject {
     @Published var launchAtLogin: Bool {
         didSet { updateLaunchAtLoginRegistration() }
     }
+    @Published var dailyReminderEnabled: Bool {
+        didSet {
+            defaults.set(dailyReminderEnabled, forKey: Keys.dailyReminderEnabled)
+            if dailyReminderEnabled && !launchAtLogin {
+                launchAtLogin = true
+            }
+            updateDailyReminderLauncher()
+            dailyReminderChanged?()
+        }
+    }
+    @Published private(set) var dailyReminderMinuteOfDay: Int {
+        didSet {
+            defaults.set(dailyReminderMinuteOfDay, forKey: Keys.dailyReminderMinuteOfDay)
+            updateDailyReminderLauncher()
+            dailyReminderChanged?()
+        }
+    }
     @Published var completionBehavior: CompletionBehavior {
         didSet { defaults.set(completionBehavior.rawValue, forKey: Keys.completionBehavior) }
     }
     @Published private(set) var launchAtLoginMessage: String?
+    @Published var dailyReminderFallbackMessage: String?
+    @Published private(set) var dailyReminderLauncherMessage: String?
     @Published var defaultShowInFullscreen: Bool {
         didSet {
             defaults.set(defaultShowInFullscreen, forKey: Keys.defaultShowInFullscreen)
@@ -293,6 +324,9 @@ final class NoteStore: ObservableObject {
         let loginStatus = SMAppService.mainApp.status
         launchAtLogin = loginStatus == .enabled || loginStatus == .requiresApproval
         launchAtLoginMessage = loginStatus == .requiresApproval ? "需要在系统设置的登录项中批准" : nil
+        dailyReminderEnabled = defaults.object(forKey: Keys.dailyReminderEnabled) as? Bool ?? false
+        let savedReminderMinute = defaults.object(forKey: Keys.dailyReminderMinuteOfDay) as? Int ?? 9 * 60
+        dailyReminderMinuteOfDay = min(max(savedReminderMinute, 0), 23 * 60 + 59)
         completionBehavior = CompletionBehavior(rawValue: defaults.string(forKey: Keys.completionBehavior) ?? "") ?? .strikethrough
         defaultShowInFullscreen = defaults.object(forKey: Keys.defaultShowInFullscreen) as? Bool ?? true
         suggestionsEnabled = defaults.object(forKey: Keys.suggestionsEnabled) as? Bool ?? true
@@ -325,6 +359,10 @@ final class NoteStore: ObservableObject {
             rules = []
         }
         activeProfileID = loadedProfiles[0].id
+        if dailyReminderEnabled && !launchAtLogin {
+            launchAtLogin = true
+        }
+        updateDailyReminderLauncher()
     }
 
     func setText(_ value: String, for profileID: UUID) {
@@ -405,6 +443,43 @@ final class NoteStore: ObservableObject {
     func setTaskLinksEnabled(_ enabled: Bool) {
         flushText()
         updateActive { $0.taskLinksEnabled = enabled }
+    }
+
+    var dailyReminderTime: Date {
+        let calendar = Calendar.current
+        let startOfToday = calendar.startOfDay(for: Date())
+        return calendar.date(byAdding: .minute, value: dailyReminderMinuteOfDay,
+                             to: startOfToday) ?? startOfToday
+    }
+
+    func setDailyReminderTime(_ date: Date) {
+        let components = Calendar.current.dateComponents([.hour, .minute], from: date)
+        guard let hour = components.hour, let minute = components.minute else { return }
+        let value = min(max(hour * 60 + minute, 0), 23 * 60 + 59)
+        guard value != dailyReminderMinuteOfDay else { return }
+        dailyReminderMinuteOfDay = value
+    }
+
+    func dailyReminderIsDue(at date: Date = Date(), calendar: Calendar = .current) -> Bool {
+        guard dailyReminderEnabled else { return false }
+        if let lastDelivery = defaults.object(forKey: Keys.lastDailyReminderDelivery) as? Date,
+           calendar.isDate(lastDelivery, inSameDayAs: date) {
+            return false
+        }
+        let components = calendar.dateComponents([.hour, .minute], from: date)
+        guard let hour = components.hour, let minute = components.minute else { return false }
+        return hour * 60 + minute >= dailyReminderMinuteOfDay
+    }
+
+    func markDailyReminderDelivered(at date: Date = Date()) {
+        defaults.set(date, forKey: Keys.lastDailyReminderDelivery)
+    }
+
+    private func updateDailyReminderLauncher() {
+        dailyReminderLauncherMessage = DailyReminderLauncher.update(
+            enabled: dailyReminderEnabled,
+            minuteOfDay: dailyReminderMinuteOfDay
+        )
     }
 
     func setTaskLink(_ value: String, for lineIndex: Int) {
@@ -761,6 +836,24 @@ final class NoteStore: ObservableObject {
         return rule.showInFullscreen ?? true
     }
 
+    func hasEnabledAssociation(for bundleID: String?) -> Bool {
+        guard let bundleID else { return false }
+        return rules.contains { rule in
+            rule.enabled && rule.bundleIdentifier == bundleID &&
+                profiles.contains(where: { $0.id == rule.profileID })
+        }
+    }
+
+    func setEdgeDockSide(_ side: EdgeDockSide?) {
+        guard edgeDockSide != side else { return }
+        edgeDockSide = side
+        if side != nil {
+            isHovering = false
+            showingAppearance = false
+            showingSettings = false
+        }
+    }
+
     func deleteRule(_ id: UUID) {
         rules.removeAll { $0.id == id }
         refreshForFrontmostApp()
@@ -865,7 +958,9 @@ final class NoteStore: ObservableObject {
                 completionBehavior: completionBehavior.rawValue,
                 ignoredSuggestionIDs: Array(ignoredSuggestionIDs),
                 windowFrame: panelWindow.map { NSStringFromRect($0.frame) }
-                    ?? defaults.string(forKey: Keys.windowFrame)
+                    ?? defaults.string(forKey: Keys.windowFrame),
+                dailyReminderEnabled: dailyReminderEnabled,
+                dailyReminderMinuteOfDay: dailyReminderMinuteOfDay
             )
             let backup = NoteBackup(formatVersion: 1, exportedAt: Date(),
                                     profiles: profiles, rules: rules,
@@ -933,6 +1028,12 @@ final class NoteStore: ObservableObject {
                 ?? .strikethrough
             ignoredSuggestionIDs = Set(preferences.ignoredSuggestionIDs)
             defaults.set(Array(ignoredSuggestionIDs), forKey: Keys.ignoredSuggestionIDs)
+            if let reminderMinute = preferences.dailyReminderMinuteOfDay {
+                dailyReminderMinuteOfDay = min(max(reminderMinute, 0), 23 * 60 + 59)
+            }
+            if let reminderEnabled = preferences.dailyReminderEnabled {
+                dailyReminderEnabled = reminderEnabled
+            }
             if let value = preferences.windowFrame,
                let frame = Self.validatedFrame(value) {
                 defaults.set(value, forKey: Keys.windowFrame)
