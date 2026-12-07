@@ -129,6 +129,7 @@ private struct BackupPreferences: Codable {
     var windowFrame: String?
     var dailyReminderEnabled: Bool? = nil
     var dailyReminderMinuteOfDay: Int? = nil
+    var dockAssociatedApps: Bool? = nil
 }
 
 enum EdgeDockSide {
@@ -141,6 +142,7 @@ final class NoteStore: ObservableObject {
     private enum Keys {
         static let alwaysOnTop = "alwaysOnTop"
         static let showOnAllSpaces = "showOnAllSpaces"
+        static let dockAssociatedApps = "dockAssociatedApps"
         static let showStatusItem = "showStatusItem"
         static let completionBehavior = "completionBehavior"
         static let defaultShowInFullscreen = "defaultShowInFullscreen"
@@ -178,6 +180,12 @@ final class NoteStore: ObservableObject {
     @Published var alwaysOnTop: Bool {
         didSet {
             defaults.set(alwaysOnTop, forKey: Keys.alwaysOnTop)
+            windowBehaviorChanged?()
+        }
+    }
+    @Published var dockAssociatedApps: Bool {
+        didSet {
+            defaults.set(dockAssociatedApps, forKey: Keys.dockAssociatedApps)
             windowBehaviorChanged?()
         }
     }
@@ -319,6 +327,7 @@ final class NoteStore: ObservableObject {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         alwaysOnTop = defaults.object(forKey: Keys.alwaysOnTop) as? Bool ?? true
+        dockAssociatedApps = defaults.object(forKey: Keys.dockAssociatedApps) as? Bool ?? true
         showOnAllSpaces = defaults.object(forKey: Keys.showOnAllSpaces) as? Bool ?? true
         showStatusItem = defaults.object(forKey: Keys.showStatusItem) as? Bool ?? true
         let loginStatus = SMAppService.mainApp.status
@@ -960,7 +969,8 @@ final class NoteStore: ObservableObject {
                 windowFrame: panelWindow.map { NSStringFromRect($0.frame) }
                     ?? defaults.string(forKey: Keys.windowFrame),
                 dailyReminderEnabled: dailyReminderEnabled,
-                dailyReminderMinuteOfDay: dailyReminderMinuteOfDay
+                dailyReminderMinuteOfDay: dailyReminderMinuteOfDay,
+                dockAssociatedApps: dockAssociatedApps
             )
             let backup = NoteBackup(formatVersion: 1, exportedAt: Date(),
                                     profiles: profiles, rules: rules,
@@ -1020,6 +1030,9 @@ final class NoteStore: ObservableObject {
         rules = backup.rules
         if let preferences = backup.preferences {
             alwaysOnTop = preferences.alwaysOnTop
+            if let dockAssociatedApps = preferences.dockAssociatedApps {
+                self.dockAssociatedApps = dockAssociatedApps
+            }
             showOnAllSpaces = preferences.showOnAllSpaces
             showStatusItem = preferences.showStatusItem
             defaultShowInFullscreen = preferences.defaultShowInFullscreen

@@ -9,10 +9,17 @@ struct RuleSettingsView: View {
             VStack(alignment: .leading, spacing: 16) {
                 Text("便签与 App 关联")
                     .font(.headline)
+                Toggle("关联 App 时吸附", isOn: $store.dockAssociatedApps)
+                    .font(.caption)
+                    .help("关联的 App 有可见窗口时，便签优先贴到窗口边缘。")
                 Toggle("始终置顶", isOn: $store.alwaysOnTop)
                     .font(.caption)
+                    .help("控制未吸附的便签在普通桌面上的层级。")
                 Toggle("在所有桌面显示", isOn: $store.showOnAllSpaces)
                     .font(.caption)
+                Toggle("未关联 App 全屏时显示便签", isOn: $store.defaultShowInFullscreen)
+                    .font(.caption)
+                    .help("已关联的 App 使用各自的全屏设置。")
                 Toggle("在菜单栏显示便签图标", isOn: $store.showStatusItem)
                     .font(.caption)
                 Toggle("登录时自动启动", isOn: $store.launchAtLogin)
@@ -93,8 +100,6 @@ struct RuleSettingsView: View {
                     .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
                 }
                 Toggle("建议为新 App 创建便签", isOn: $store.suggestionsEnabled)
-                    .font(.caption)
-                Toggle("未关联 App 全屏时显示便签", isOn: $store.defaultShowInFullscreen)
                     .font(.caption)
 
                 Text("便签")

@@ -79,17 +79,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var visibilityTask: Task<Void, Never>?
     private var dailyReminderTimer: Timer?
     private var dailyReminderActivity: NSObjectProtocol?
+    private var dailyReminderDeferred = false
     private var fallbackReminderTask: Task<Void, Never>?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var globalMouseMonitor: Any?
     private var dockTrackingTimer: Timer?
     private var dockHandleWindow: AppDockHandlePanel?
-    private var hiddenForFullscreen = true
+    private var windowPolicy: NoteWindowPolicy?
     private var hiddenByUser = false
     private var edgeDockEligible = false
     private var edgeDockExpanded = false
     private var edgeDockApp: NSRunningApplication?
     private var contextApp: NSRunningApplication?
+    private let contextClock = ContinuousClock()
+    private var nextFullscreenCheck: ContinuousClock.Instant?
     private var dockHandleDirection: EdgeDockSide?
     private var expandedEdgeDockFrame: NSRect?
     private var changingEdgeDockFrame = false
@@ -118,10 +121,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         panel.acceptsMouseMovedEvents = true
         panel.isFloatingPanel = true
         panel.hidesOnDeactivate = false
-        panel.level = .screenSaver
-        // A nonactivating utility panel can join and stay above another app's full-screen Space.
-        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications,
-                                    .fullScreenAuxiliary, .stationary]
         panel.minSize = NSSize(width: 240, height: 200)
         panel.isMovableByWindowBackground = false
         window = panel
@@ -239,8 +238,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         handle.isFloatingPanel = true
         handle.hidesOnDeactivate = false
         handle.becomesKeyOnlyIfNeeded = true
-        handle.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications,
-                                     .fullScreenAuxiliary, .stationary]
         handle.onClick = { [weak self] in self?.revealDockedNote() }
         return handle
     }
@@ -270,53 +267,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                                        force: Bool = false) {
         guard let app = app ?? activeContextApplication() else { return }
         let appChanged = contextApp?.processIdentifier != app.processIdentifier
-        let shouldDock = !store.alwaysOnTop &&
-            store.hasEnabledAssociation(for: app.bundleIdentifier) &&
-            appWindowAnchor(for: app) != nil
-        let dockingIsOutOfSync = shouldDock
+        let mayDock = store.dockAssociatedApps && store.hasEnabledAssociation(for: app.bundleIdentifier)
+        let now = contextClock.now
+        // A Space change can be reported before the new window bounds are ready.
+        // Recheck even when the same unassociated app stays active, at a slower rate
+        // than the existing dock tracking loop.
+        if !force && !appChanged && !mayDock && !edgeDockEligible,
+           let nextFullscreenCheck, now < nextFullscreenCheck { return }
+        nextFullscreenCheck = now.advanced(by: .seconds(1))
+
+        let anchor = appWindowAnchor(for: app)
+        let policy = resolvedWindowPolicy(for: app, anchor: anchor)
+        let dockingIsOutOfSync = policy.usesDock
             ? (!edgeDockEligible || edgeDockApp?.processIdentifier != app.processIdentifier)
             : edgeDockEligible
-        guard force || appChanged || dockingIsOutOfSync else { return }
+        guard force || appChanged || policy != windowPolicy || dockingIsOutOfSync else { return }
 
         contextApp = app
         if force || appChanged { store.handleActivatedApp(app) }
-        applyWindowBehavior(for: app)
+        applyWindowBehavior(policy, app: app, anchor: anchor)
     }
 
     private func applyWindowBehavior(for app: NSRunningApplication?) {
         let anchor = appWindowAnchor(for: app)
-        let fullscreen = anchor.map(isFullscreen) ?? false
-        let policy = store.showInFullscreen(for: app?.bundleIdentifier)
-        let shouldHide = fullscreen && !policy
-        let shouldUseEdgeDock = !shouldHide && !store.alwaysOnTop &&
-            store.hasEnabledAssociation(for: app?.bundleIdentifier)
-        // Follow regular desktops only when requested; a visible full-screen note
-        // still joins that App's Space under its separate per-App policy.
-        var behavior: NSWindow.CollectionBehavior = [.canJoinAllApplications,
-                                                     .fullScreenAuxiliary, .stationary]
-        if store.showOnAllSpaces || (fullscreen && policy) {
-            behavior.insert(.canJoinAllSpaces)
-        }
-        if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
-        if dockHandleWindow?.collectionBehavior != behavior {
-            dockHandleWindow?.collectionBehavior = behavior
-        }
-        // The full-screen display choice takes priority over normal desktop stacking.
-        let level: NSWindow.Level = fullscreen && policy ? .screenSaver :
-            ((store.alwaysOnTop || shouldUseEdgeDock) ? .floating : .normal)
-        if window.level != level { window.level = level }
-        if dockHandleWindow?.level != level { dockHandleWindow?.level = level }
+        applyWindowBehavior(resolvedWindowPolicy(for: app, anchor: anchor), app: app, anchor: anchor)
+    }
 
-        hiddenForFullscreen = shouldHide
-        if shouldHide {
-            disableAppDocking(showRestoredWindow: false)
-            store.suspendBackgroundRendering()
-            window.orderOut(nil)
-            dockHandleWindow?.orderOut(nil)
+    private func resolvedWindowPolicy(for app: NSRunningApplication?, anchor: AppWindowAnchor?) -> NoteWindowPolicy {
+        NoteWindowPolicy(isFullscreen: anchor.map(isFullscreen) ?? false,
+                         allowsFullscreen: store.showInFullscreen(for: app?.bundleIdentifier),
+                         showOnAllSpaces: store.showOnAllSpaces,
+                         alwaysOnTop: store.alwaysOnTop,
+                         dockingEnabled: store.dockAssociatedApps,
+                         hasDockTarget: anchor != nil && store.hasEnabledAssociation(for: app?.bundleIdentifier))
+    }
+
+    private func applyWindowBehavior(_ policy: NoteWindowPolicy, app: NSRunningApplication?, anchor: AppWindowAnchor?) {
+        if anchor == nil, let app, edgeDockEligible, !hiddenByUser,
+           edgeDockApp?.processIdentifier == app.processIdentifier {
+            handleMissingDockedAppWindow(excluding: app.processIdentifier)
             return
         }
 
-        updateAppDocking(eligible: shouldUseEdgeDock, app: app, anchor: anchor)
+        windowPolicy = policy
+        if policy.hidesInFullscreen {
+            window.orderOut(nil)
+            disableAppDocking()
+            store.suspendBackgroundRendering()
+        }
+
+        let behavior = policy.collectionBehavior
+        if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
+        if dockHandleWindow?.collectionBehavior != behavior {
+            dockHandleWindow?.orderOut(nil)
+            if policy.isFullscreen && policy.usesDock {
+                // A handle created on a desktop can remain tied to it when a full-screen Space opens.
+                dockHandleWindow = makeDockHandleWindow()
+                dockHandleDirection = nil
+            }
+            dockHandleWindow?.collectionBehavior = behavior
+        }
+        let level = policy.level
+        if window.level != level { window.level = level }
+        if dockHandleWindow?.level != level { dockHandleWindow?.level = level }
+
+        guard !policy.hidesInFullscreen else { return }
+
+        updateAppDocking(eligible: policy.usesDock, app: app)
+        if dailyReminderDeferred, presentDailyReminderIfDue() { return }
         guard !hiddenByUser else {
             window.orderOut(nil)
             dockHandleWindow?.orderOut(nil)
@@ -329,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             store.resumeBackgroundRendering()
             dockHandleWindow?.orderOut(nil)
             if !window.isVisible {
-                if store.alwaysOnTop {
+                if level != .normal {
                     window.orderFrontRegardless()
                 } else {
                     window.orderFront(nil)
@@ -338,25 +356,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
     }
 
-    private func updateAppDocking(eligible: Bool, app: NSRunningApplication?,
-                                  anchor: AppWindowAnchor?) {
+    private func updateAppDocking(eligible: Bool, app: NSRunningApplication?) {
         guard eligible else {
-            disableAppDocking(showRestoredWindow: !hiddenByUser)
+            disableAppDocking()
             return
         }
 
         let appChanged = edgeDockApp?.processIdentifier != app?.processIdentifier
+        let keepSettingsOpen = !edgeDockEligible && window.isVisible &&
+            (store.showingAppearance || store.showingSettings)
         if !edgeDockEligible, expandedEdgeDockFrame == nil || window.isVisible {
             expandedEdgeDockFrame = window.frame
         }
         edgeDockEligible = eligible
         edgeDockApp = app
         if appChanged {
-            edgeDockExpanded = false
+            edgeDockExpanded = keepSettingsOpen
         }
     }
 
-    private func disableAppDocking(showRestoredWindow: Bool) {
+    private func disableAppDocking() {
         let wasDocking = edgeDockEligible
         edgeDockEligible = false
         edgeDockExpanded = false
@@ -368,13 +387,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             changingEdgeDockFrame = true
             window.setFrame(frame, display: true)
             changingEdgeDockFrame = false
-        }
-        guard showRestoredWindow, !hiddenForFullscreen else { return }
-        store.resumeBackgroundRendering()
-        if store.alwaysOnTop {
-            window.orderFrontRegardless()
-        } else {
-            window.orderFront(nil)
         }
     }
 
@@ -396,7 +408,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func revealDockedNote() {
-        guard edgeDockEligible else { return }
+        guard edgeDockEligible, windowPolicy?.hidesInFullscreen == false else { return }
         let anchor = appWindowAnchor(for: edgeDockApp)
         let side = store.edgeDockSide ?? anchor.map { preferredDockSide(for: $0) } ?? .right
         let baseFrame = expandedEdgeDockFrame ?? store.restoredFrame() ?? window.frame
@@ -415,12 +427,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func collapseExpandedEdgeDockIfNeeded() {
         guard edgeDockEligible, edgeDockExpanded, !hiddenByUser,
-              store.hasEnabledAssociation(for: NSWorkspace.shared.frontmostApplication?.bundleIdentifier),
-              !store.showingAppearance, !store.showingSettings else { return }
+              !store.showingAppearance, !store.showingSettings,
+              let app = externalFrontmostApplication(),
+              app.processIdentifier == edgeDockApp?.processIdentifier else { return }
+        let anchor = appWindowAnchor(for: app)
+        let policy = resolvedWindowPolicy(for: app, anchor: anchor)
+        guard policy.usesDock, let anchor else { return }
         edgeDockExpanded = false
-        let app = NSWorkspace.shared.frontmostApplication
-        edgeDockApp = app
-        collapseDockedNote(anchor: appWindowAnchor(for: app))
+        collapseDockedNote(anchor: anchor)
     }
 
     private func updateDockHandlePosition() {
@@ -472,11 +486,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     private func showExplicitNoteWithoutAppWindow() {
-        hiddenForFullscreen = false
-        disableAppDocking(showRestoredWindow: false)
+        applyWindowBehavior(for: nil)
         guard !hiddenByUser else { return }
-        store.resumeBackgroundRendering()
-        window.level = store.alwaysOnTop ? .floating : .normal
         window.orderFrontRegardless()
     }
 
@@ -571,10 +582,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                   let y = (bounds["Y"] as? NSNumber)?.doubleValue,
                   let width = (bounds["Width"] as? NSNumber)?.doubleValue,
                   let height = (bounds["Height"] as? NSNumber)?.doubleValue,
-                  width >= 160, height >= 120 else { return nil }
+                  width >= 160, height >= 24 else { return nil }
             return CGRect(x: x, y: y, width: width, height: height)
         }
-        guard let cgFrame = candidates.max(by: { $0.width * $0.height < $1.width * $1.height }) else {
+        guard let cgFrame = candidates.lazy.filter({ $0.height >= 120 })
+            .max(by: { $0.width * $0.height < $1.width * $1.height }) else {
             return nil
         }
 
@@ -589,15 +601,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
                 $1.1.intersection(cgFrame).width * $1.1.intersection(cgFrame).height
         }), !displayFrame.intersection(cgFrame).isNull else { return nil }
 
-        let localX = cgFrame.minX - displayFrame.minX
-        let localY = cgFrame.minY - displayFrame.minY
+        let windowFrame = frameIncludingFullscreenToolbar(cgFrame, candidates: candidates,
+                                                          display: displayFrame,
+                                                          safeTop: screen.safeAreaInsets.top)
+        let localX = windowFrame.minX - displayFrame.minX
+        let localY = windowFrame.minY - displayFrame.minY
         let appKitFrame = NSRect(
             x: screen.frame.minX + localX,
-            y: screen.frame.maxY - localY - cgFrame.height,
-            width: cgFrame.width,
-            height: cgFrame.height
+            y: screen.frame.maxY - localY - windowFrame.height,
+            width: windowFrame.width,
+            height: windowFrame.height
         )
         return AppWindowAnchor(frame: appKitFrame, screen: screen)
+    }
+
+    private func frameIncludingFullscreenToolbar(_ body: CGRect, candidates: [CGRect],
+                                                 display: CGRect, safeTop: CGFloat) -> CGRect {
+        // Chrome can expose its toolbar and full-screen content as separate windows.
+        // Only combine a narrow top strip with a body reaching the bottom of the display.
+        let tolerance: CGFloat = 4
+        guard body.width >= display.width * 0.95,
+              abs(body.minX - display.minX) <= tolerance,
+              abs(body.maxX - display.maxX) <= tolerance,
+              abs(body.maxY - display.maxY) <= tolerance,
+              body.height < display.height * 0.90 else { return body }
+
+        guard let toolbar = candidates.first(where: { candidate in
+            abs(candidate.minX - body.minX) <= tolerance &&
+                abs(candidate.maxX - body.maxX) <= tolerance &&
+                candidate.minY >= display.minY - tolerance &&
+                candidate.minY <= display.minY + safeTop + tolerance &&
+                candidate.minY < body.minY &&
+                candidate.maxY >= body.minY - tolerance &&
+                candidate.maxY <= body.minY + candidate.height * 0.5 &&
+                candidate.height <= display.height * 0.25
+        }) else { return body }
+        return body.union(toolbar)
     }
 
     private func isFullscreen(_ anchor: AppWindowAnchor) -> Bool {
@@ -697,7 +736,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if noteIsVisible {
             store.hideNote()
         } else {
-            showNote(sender)
+            showNote()
         }
     }
 
@@ -705,7 +744,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.isVisible || dockHandleWindow?.isVisible == true
     }
 
-    @objc private func showNote(_ sender: Any?) {
+    @discardableResult
+    private func showNote() -> Bool {
+        refreshFullscreenVisibility()
+        hiddenByUser = false
+        guard windowPolicy?.hidesInFullscreen == false else { return false }
+        revealNoteWithCurrentPolicy()
+        return true
+    }
+
+    private func revealNoteWithCurrentPolicy() {
         hiddenByUser = false
         store.resumeBackgroundRendering()
         if edgeDockEligible {
@@ -805,8 +853,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func deliverDailyReminderIfDue() {
         guard store.dailyReminderIsDue() else { return }
+        refreshFullscreenVisibility()
+        _ = presentDailyReminderIfDue()
+    }
+
+    private func presentDailyReminderIfDue() -> Bool {
+        dailyReminderDeferred = false
+        guard store.dailyReminderIsDue() else { return false }
+        guard windowPolicy?.hidesInFullscreen == false else {
+            dailyReminderDeferred = true
+            return false
+        }
         store.markDailyReminderDelivered()
-        showNote(nil)
+        revealNoteWithCurrentPolicy()
+        return true
     }
 
     private func updateDailyReminderActivity() {
@@ -823,14 +883,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !window.isVisible { showNote(nil) }
+        if windowPolicy?.hidesInFullscreen == true || !window.isVisible { showNote() }
         return true
     }
 
     @objc private func quit(_ sender: Any?) { NSApp.terminate(nil) }
 
     @objc private func showSettings(_ sender: Any?) {
-        showNote(sender)
+        guard showNote() else { return }
         store.showingSettings = true
         window.makeKeyAndOrderFront(nil)
     }
