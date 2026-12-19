@@ -5,21 +5,163 @@ struct RuleSettingsView: View {
     @ObservedObject var store: NoteStore
 
     var body: some View {
+        ScrollViewReader { reader in
+            settings
+                .onChange(of: store.expandedRuleID) { _, id in
+                    if let id { reader.scrollTo(id) }
+                }
+        }
+        .frame(width: 370, height: 440)
+        .background(ArrowCursorBackground())
+        .onAppear {
+            DispatchQueue.main.async { NSCursor.arrow.set() }
+        }
+        .onHover { hovering in
+            if hovering { NSCursor.arrow.set() }
+        }
+    }
+
+    private var displaySettings: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("便签显示").font(.headline)
+            Picker("默认便签", selection: Binding(
+                get: { store.defaultProfileID },
+                set: { store.setDefaultProfile($0) }
+            )) {
+                ForEach(store.profiles) { profile in
+                    Text(profile.name).tag(profile.id)
+                }
+            }
+            Grid(horizontalSpacing: 6, verticalSpacing: 6) {
+                GridRow {
+                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    Text("普通窗口")
+                    Text("全屏时")
+                }
+                .foregroundStyle(.secondary)
+                displayRow("已关联 App", modes: $store.displaySettings.linked)
+                displayRow("未关联 App", modes: $store.displaySettings.unlinked)
+            }
+            Toggle("在所有桌面显示", isOn: $store.showOnAllSpaces)
+        }
+        .font(.caption)
+        .controlSize(.small)
+    }
+
+    private func displayRow(_ title: String, modes: Binding<DisplayModes>) -> some View {
+        GridRow {
+            Text(title).fixedSize().gridColumnAlignment(.leading)
+            Picker(title + " 普通窗口", selection: modes.normal) {
+                ForEach(NoteDisplayMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: .infinity)
+            Picker(title + " 全屏时", selection: modes.fullscreen) {
+                ForEach(FullscreenDisplayMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var softwareRules: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("软件规则").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button("＋ 添加软件…") {
+                    if let id = store.addAppRule() { store.expandedRuleID = id }
+                }
+                .buttonStyle(.link)
+            }
+            ForEach(store.rules) { rule in
+                DisclosureGroup(isExpanded: Binding(
+                    get: { store.expandedRuleID == rule.id },
+                    set: { store.expandedRuleID = $0 ? rule.id : nil }
+                )) {
+                    ruleEditor(rule)
+                } label: {
+                    Button {
+                        store.expandedRuleID = store.expandedRuleID == rule.id ? nil : rule.id
+                    } label: {
+                        HStack {
+                            Image(nsImage: NSWorkspace.shared.icon(forFile: rule.appPath))
+                                .resizable().frame(width: 18, height: 18)
+                            Text(rule.appName).lineLimit(1)
+                            Spacer()
+                            Text(rule.enabled ? profileName(for: rule) : "已暂停")
+                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(rule.bundleIdentifier)
+                }
+                .id(rule.id)
+            }
+        }
+    }
+
+    private func profileName(for rule: AppRule) -> String {
+        store.profiles.first(where: { $0.id == rule.profileID })?.name ?? "未关联"
+    }
+
+    private func binding<Value>(_ rule: AppRule, _ key: WritableKeyPath<AppRule, Value>) -> Binding<Value> {
+        Binding(
+            get: { (store.rules.first(where: { $0.id == rule.id }) ?? rule)[keyPath: key] },
+            set: { value in store.updateRule(rule.id) { $0[keyPath: key] = value } }
+        )
+    }
+
+    private func ruleEditor(_ rule: AppRule) -> some View {
+        let linked = rule.profileID != nil
+        let modes = linked ? store.displaySettings.linked : store.displaySettings.unlinked
+        let follow = linked ? "随已关联 App · " : "随未关联 App · "
+        return VStack(alignment: .leading, spacing: 8) {
+            Picker("关联便签", selection: binding(rule, \.profileID)) {
+                Text("未关联").tag(UUID?.none)
+                ForEach(store.profiles) { profile in
+                    Text(profile.name).tag(Optional(profile.id))
+                }
+            }
+            Picker("普通窗口", selection: binding(rule, \.normalMode)) {
+                Text(follow + modes.normal.title).tag(NoteDisplayMode?.none)
+                ForEach(NoteDisplayMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(Optional(mode))
+                }
+            }
+            Picker("全屏时", selection: binding(rule, \.fullscreenMode)) {
+                Text(follow + modes.fullscreen.title).tag(FullscreenDisplayMode?.none)
+                ForEach(FullscreenDisplayMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(Optional(mode))
+                }
+            }
+            HStack {
+                Toggle("启用", isOn: binding(rule, \.enabled)).toggleStyle(.switch)
+                Spacer()
+                Button("移除这条规则", role: .destructive) {
+                    store.expandedRuleID = nil
+                    store.deleteRule(rule.id)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(9)
+        .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
+        .font(.caption)
+        .controlSize(.small)
+    }
+
+    private var settings: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text("便签与 App 关联")
-                    .font(.headline)
-                Toggle("关联 App 时吸附", isOn: $store.dockAssociatedApps)
-                    .font(.caption)
-                    .help("关联的 App 有可见窗口时，便签优先贴到窗口边缘。")
-                Toggle("始终置顶", isOn: $store.alwaysOnTop)
-                    .font(.caption)
-                    .help("控制未吸附的便签在普通桌面上的层级。")
-                Toggle("在所有桌面显示", isOn: $store.showOnAllSpaces)
-                    .font(.caption)
-                Toggle("未关联 App 全屏时显示便签", isOn: $store.defaultShowInFullscreen)
-                    .font(.caption)
-                    .help("已关联的 App 使用各自的全屏设置。")
+                displaySettings
+                softwareRules
+                Divider()
                 Toggle("在菜单栏显示便签图标", isOn: $store.showStatusItem)
                     .font(.caption)
                 Toggle("登录时自动启动", isOn: $store.launchAtLogin)
@@ -124,7 +266,7 @@ struct RuleSettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(!store.canDeleteProfile(profile.id))
-                            .help(store.canDeleteProfile(profile.id) ? "删除此便签" : "先将关联的 App 改为其他便签")
+                            .help(store.canDeleteProfile(profile.id) ? "删除此便签" : "请先解除此便签的 App 关联")
                         }
                     }
                 }
@@ -132,60 +274,6 @@ struct RuleSettingsView: View {
                     TextField("新便签名称", text: $store.newProfileName)
                     Button("添加便签") { store.addProfile() }
                 }
-
-                Divider()
-                HStack {
-                    Text("App 关联")
-                        .font(.subheadline.weight(.semibold))
-                    Spacer()
-                    Button("添加 App…") { store.addAppRule() }
-                }
-                if store.rules.isEmpty {
-                    Text("还没有关联。先选中上方便签，再添加 App。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(store.rules) { rule in
-                    VStack(alignment: .leading, spacing: 5) {
-                        HStack {
-                            Image(nsImage: NSWorkspace.shared.icon(forFile: rule.appPath))
-                                .resizable().frame(width: 20, height: 20)
-                            Text(rule.appName).font(.subheadline.weight(.medium))
-                            Text(rule.source == .suggested ? "建议" : "手动")
-                                .font(.caption2).foregroundStyle(.secondary)
-                            Spacer()
-                            Button(role: .destructive) { store.deleteRule(rule.id) } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Text(rule.bundleIdentifier)
-                            .font(.caption2).foregroundStyle(.secondary)
-                        HStack {
-                            Picker("关联便签", selection: Binding(
-                                get: { store.rules.first(where: { $0.id == rule.id })?.profileID ?? rule.profileID },
-                                set: { store.setRuleProfile(rule.id, profileID: $0) }
-                            )) {
-                                ForEach(store.profiles) { profile in
-                                    Text(profile.name).tag(profile.id)
-                                }
-                            }
-                            Toggle("启用", isOn: Binding(
-                                get: { store.rules.first(where: { $0.id == rule.id })?.enabled ?? rule.enabled },
-                                set: { store.setRuleEnabled(rule.id, enabled: $0) }
-                            ))
-                            .toggleStyle(.switch)
-                        }
-                        Toggle("此 App 全屏时显示便签", isOn: Binding(
-                            get: { store.rules.first(where: { $0.id == rule.id })?.showInFullscreen ?? true },
-                            set: { store.setRuleShowInFullscreen(rule.id, show: $0) }
-                        ))
-                        .font(.caption)
-                    }
-                    .padding(9)
-                    .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 9))
-                }
-
                 Divider()
                 Text("数据安全")
                     .font(.subheadline.weight(.semibold))
@@ -198,14 +286,6 @@ struct RuleSettingsView: View {
                 }
             }
             .padding(16)
-        }
-        .frame(width: 370, height: 440)
-        .background(ArrowCursorBackground())
-        .onAppear {
-            DispatchQueue.main.async { NSCursor.arrow.set() }
-        }
-        .onHover { hovering in
-            if hovering { NSCursor.arrow.set() }
         }
     }
 

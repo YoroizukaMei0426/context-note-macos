@@ -73,6 +73,7 @@ private struct AppWindowAnchor {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private let store = NoteStore()
     private var window: NSWindow!
+    private let noteUndoManager = UndoManager()
     private var hoverTimer: Timer?
     private var statusItem: NSStatusItem?
     private var noteVisibilityMenuItem: NSMenuItem?
@@ -87,6 +88,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private var dockHandleWindow: AppDockHandlePanel?
     private var windowPolicy: NoteWindowPolicy?
     private var hiddenByUser = false
+    private var temporarilyRevealed = false
     private var edgeDockEligible = false
     private var edgeDockExpanded = false
     private var edgeDockApp: NSRunningApplication?
@@ -103,37 +105,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         installMenu()
         updateStatusItemVisibility()
         let startFrame = store.restoredFrame() ?? NSRect(x: 120, y: 320, width: 360, height: 440)
-        let panel = NotePanel(
-            contentRect: startFrame,
-            styleMask: [.borderless, .resizable, .nonactivatingPanel],
-            backing: .buffered,
-            defer: false
-        )
-        panel.handleLockedUndo = { [weak self] isRedo in
-            guard let self, store.isTextLocked else { return false }
-            if !isRedo { _ = store.performTransientTaskUndo?() }
-            return true
-        }
-        panel.title = "情境便签"
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.acceptsMouseMovedEvents = true
-        panel.isFloatingPanel = true
-        panel.hidesOnDeactivate = false
-        panel.minSize = NSSize(width: 240, height: 200)
-        panel.isMovableByWindowBackground = false
-        window = panel
+        installNotePanel(frame: startFrame, content: NSHostingView(rootView: NoteView(store: store)))
         dockHandleWindow = makeDockHandleWindow()
-        store.panelWindow = panel
-        store.updateBackgroundDecodeLimit(for: panel)
-        panel.contentView = NSHostingView(rootView: NoteView(store: store))
-        panel.delegate = self
         store.save(frame: startFrame)
-        store.windowBehaviorChanged = { [weak self] in self?.refreshFullscreenVisibility() }
+        store.windowBehaviorChanged = { [weak self] in
+            self?.temporarilyRevealed = false
+            self?.synchronizeAppContext(force: true)
+        }
         store.statusItemVisibilityChanged = { [weak self] in self?.updateStatusItemVisibility() }
         store.noteHiddenByUser = { [weak self] in
             self?.hiddenByUser = true
+            self?.temporarilyRevealed = false
             self?.dockHandleWindow?.orderOut(nil)
         }
         store.dailyReminderChanged = { [weak self] in self?.scheduleDailyReminder() }
@@ -158,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             Task { @MainActor in self?.updateHover() }
         }
         dockTrackingTimer = Timer.scheduledTimer(withTimeInterval: 0.3, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.updateDockHandlePosition() }
+            Task { @MainActor in self?.synchronizeAppContext() }
         }
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
@@ -178,14 +160,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
-        let ownProcessID = ProcessInfo.processInfo.processIdentifier
-        let initialApp = externalFrontmostApplication() ??
-            topmostVisibleApplication(excluding: [ownProcessID])
-        if let initialApp {
-            synchronizeAppContext(with: initialApp, force: true)
-        } else {
-            showExplicitNoteWithoutAppWindow()
-        }
+        synchronizeAppContext(force: true)
         deliverDailyReminderIfDue()
         scheduleDailyReminder()
     }
@@ -200,8 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     @objc private func frontmostAppChanged(_ notification: Notification) {
         let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
         guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
-        contextApp = app
-        store.handleActivatedApp(app)
+        synchronizeAppContext(force: true)
         scheduleFullscreenVisibilityRefresh()
     }
 
@@ -220,8 +194,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         visibilityTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(350))
             guard !Task.isCancelled else { return }
-            self?.refreshFullscreenVisibility()
+            self?.synchronizeAppContext(force: true)
         }
+    }
+
+    private func installNotePanel(frame: NSRect, content: NSView) {
+        let panel = NotePanel(
+            contentRect: frame,
+            styleMask: [.borderless, .resizable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.handleLockedUndo = { [weak self] isRedo in
+            guard let self, store.isTextLocked else { return false }
+            if !isRedo { _ = store.performTransientTaskUndo?() }
+            return true
+        }
+        panel.title = "情境便签"
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.acceptsMouseMovedEvents = true
+        panel.isFloatingPanel = true
+        panel.hidesOnDeactivate = false
+        panel.minSize = NSSize(width: 240, height: 200)
+        panel.isMovableByWindowBackground = false
+        window = panel
+        store.panelWindow = panel
+        store.updateBackgroundDecodeLimit(for: panel)
+        panel.delegate = self
+        panel.contentView = content
+    }
+
+    func windowWillReturnUndoManager(_ window: NSWindow) -> UndoManager? {
+        noteUndoManager
     }
 
     private func makeDockHandleWindow() -> AppDockHandlePanel {
@@ -235,15 +241,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         handle.isOpaque = false
         handle.backgroundColor = .clear
         handle.hasShadow = true
+        handle.animationBehavior = .none
         handle.isFloatingPanel = true
         handle.hidesOnDeactivate = false
         handle.becomesKeyOnlyIfNeeded = true
         handle.onClick = { [weak self] in self?.revealDockedNote() }
         return handle
-    }
-
-    private func refreshFullscreenVisibility() {
-        applyWindowBehavior(for: activeContextApplication())
     }
 
     private func externalFrontmostApplication() -> NSRunningApplication? {
@@ -252,86 +255,80 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return app
     }
 
-    private func activeContextApplication() -> NSRunningApplication? {
-        guard let frontmostApp = externalFrontmostApplication() else { return contextApp }
-        guard let contextApp,
-              contextApp.processIdentifier != frontmostApp.processIdentifier,
-              appWindowAnchor(for: frontmostApp) == nil,
-              appWindowAnchor(for: contextApp) != nil else { return frontmostApp }
-        // A minimized App can remain NSWorkspace's frontmost application briefly.
-        // Keep following the visible window behind it until that App has a window again.
-        return contextApp
-    }
-
-    private func synchronizeAppContext(with app: NSRunningApplication? = nil,
-                                       force: Bool = false) {
-        guard let app = app ?? activeContextApplication() else { return }
-        let appChanged = contextApp?.processIdentifier != app.processIdentifier
-        let mayDock = store.dockAssociatedApps && store.hasEnabledAssociation(for: app.bundleIdentifier)
+    private func synchronizeAppContext(force: Bool = false, reveal: Bool = false) {
+        // The settings popover needs its host window until dismissal.
+        if store.showingSettings && window.isVisible && !reveal { return }
         let now = contextClock.now
-        // A Space change can be reported before the new window bounds are ready.
-        // Recheck even when the same unassociated app stays active, at a slower rate
-        // than the existing dock tracking loop.
-        if !force && !appChanged && !mayDock && !edgeDockEligible,
-           let nextFullscreenCheck, now < nextFullscreenCheck { return }
+        if !force && !edgeDockEligible, let nextFullscreenCheck, now < nextFullscreenCheck { return }
         nextFullscreenCheck = now.advanced(by: .seconds(1))
 
-        let anchor = appWindowAnchor(for: app)
-        let policy = resolvedWindowPolicy(for: app, anchor: anchor)
-        let dockingIsOutOfSync = policy.usesDock
-            ? (!edgeDockEligible || edgeDockApp?.processIdentifier != app.processIdentifier)
-            : edgeDockEligible
-        guard force || appChanged || policy != windowPolicy || dockingIsOutOfSync else { return }
+        var app = externalFrontmostApplication() ?? contextApp
+        var anchor = appWindowAnchor(for: app)
+        if anchor == nil {
+            // An app with its last window closed can still be frontmost.
+            let excluded = app.map { Set([$0.processIdentifier]) } ?? []
+            app = topmostVisibleApplication(excluding: excluded)
+            anchor = appWindowAnchor(for: app)
+            if anchor == nil { app = nil }
+        }
 
-        contextApp = app
-        if force || appChanged { store.handleActivatedApp(app) }
-        applyWindowBehavior(policy, app: app, anchor: anchor)
-    }
-
-    private func applyWindowBehavior(for app: NSRunningApplication?) {
-        let anchor = appWindowAnchor(for: app)
-        applyWindowBehavior(resolvedWindowPolicy(for: app, anchor: anchor), app: app, anchor: anchor)
-    }
-
-    private func resolvedWindowPolicy(for app: NSRunningApplication?, anchor: AppWindowAnchor?) -> NoteWindowPolicy {
-        NoteWindowPolicy(isFullscreen: anchor.map(isFullscreen) ?? false,
-                         allowsFullscreen: store.showInFullscreen(for: app?.bundleIdentifier),
-                         showOnAllSpaces: store.showOnAllSpaces,
-                         alwaysOnTop: store.alwaysOnTop,
-                         dockingEnabled: store.dockAssociatedApps,
-                         hasDockTarget: anchor != nil && store.hasEnabledAssociation(for: app?.bundleIdentifier))
+        let appChanged = windowPolicy == nil || contextApp?.processIdentifier != app?.processIdentifier
+        let fullscreen = anchor.map(isFullscreen) ?? false
+        let modes = store.displayModes(for: app?.bundleIdentifier)
+        var mode = fullscreen ? modes.fullscreen.windowMode : modes.normal
+        if anchor == nil && (mode == .docked || mode == .hidden) {
+            // The bare desktop has no app window to attach a handle to.
+            mode = .floating
+        }
+        if appChanged || windowPolicy?.isFullscreen != fullscreen || mode != .hidden {
+            temporarilyRevealed = false
+        }
+        if reveal && mode == .hidden { temporarilyRevealed = true }
+        let policy = NoteWindowPolicy(isFullscreen: fullscreen,
+                                      mode: temporarilyRevealed ? .pinned : mode,
+                                      showOnAllSpaces: store.showOnAllSpaces)
+        if appChanged {
+            contextApp = app
+            store.handleActivatedApp(app)
+        }
+        if force || appChanged || policy != windowPolicy {
+            applyWindowBehavior(policy, app: app, anchor: anchor)
+        } else if edgeDockEligible, !edgeDockExpanded, !hiddenByUser, let anchor {
+            updateDockHandlePosition(anchor)
+        }
     }
 
     private func applyWindowBehavior(_ policy: NoteWindowPolicy, app: NSRunningApplication?, anchor: AppWindowAnchor?) {
-        if anchor == nil, let app, edgeDockEligible, !hiddenByUser,
-           edgeDockApp?.processIdentifier == app.processIdentifier {
-            handleMissingDockedAppWindow(excluding: app.processIdentifier)
-            return
-        }
-
         windowPolicy = policy
-        if policy.hidesInFullscreen {
+        if policy.isHidden {
+            store.flushText()
             window.orderOut(nil)
             disableAppDocking()
             store.suspendBackgroundRendering()
         }
 
         let behavior = policy.collectionBehavior
-        if window.collectionBehavior != behavior { window.collectionBehavior = behavior }
-        if dockHandleWindow?.collectionBehavior != behavior {
-            dockHandleWindow?.orderOut(nil)
-            if policy.isFullscreen && policy.usesDock {
-                // A handle created on a desktop can remain tied to it when a full-screen Space opens.
+        if window.collectionBehavior != behavior {
+            if policy.isFullscreen && !policy.isHidden, let content = window.contentView {
+                // AppKit can leave desktop panels in their original Space. Keep the
+                // editor and its undo stack, moving only its host to the new Space.
+                let frame = window.frame
+                window.delegate = nil
+                window.orderOut(nil)
+                window.contentView = nil
+                installNotePanel(frame: frame, content: content)
+                dockHandleWindow?.orderOut(nil)
                 dockHandleWindow = makeDockHandleWindow()
                 dockHandleDirection = nil
             }
+            window.collectionBehavior = behavior
             dockHandleWindow?.collectionBehavior = behavior
         }
         let level = policy.level
         if window.level != level { window.level = level }
         if dockHandleWindow?.level != level { dockHandleWindow?.level = level }
 
-        guard !policy.hidesInFullscreen else { return }
+        guard !policy.isHidden else { return }
 
         updateAppDocking(eligible: policy.usesDock, app: app)
         if dailyReminderDeferred, presentDailyReminderIfDue() { return }
@@ -400,15 +397,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return
         }
 
-        let side = preferredDockSide(for: anchor)
-        configureDockHandle(for: side, anchor: anchor)
-        positionDockHandle(for: anchor, side: side)
-        store.setEdgeDockSide(side)
-        dockHandleWindow?.orderFrontRegardless()
+        updateDockHandlePosition(anchor)
     }
 
     private func revealDockedNote() {
-        guard edgeDockEligible, windowPolicy?.hidesInFullscreen == false else { return }
+        guard edgeDockEligible, windowPolicy?.isHidden == false else { return }
         let anchor = appWindowAnchor(for: edgeDockApp)
         let side = store.edgeDockSide ?? anchor.map { preferredDockSide(for: $0) } ?? .right
         let baseFrame = expandedEdgeDockFrame ?? store.restoredFrame() ?? window.frame
@@ -431,38 +424,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
               let app = externalFrontmostApplication(),
               app.processIdentifier == edgeDockApp?.processIdentifier else { return }
         let anchor = appWindowAnchor(for: app)
-        let policy = resolvedWindowPolicy(for: app, anchor: anchor)
-        guard policy.usesDock, let anchor else { return }
+        guard let anchor else { return }
         edgeDockExpanded = false
         collapseDockedNote(anchor: anchor)
     }
 
-    private func updateDockHandlePosition() {
-        synchronizeAppContext()
-        guard edgeDockEligible, !edgeDockExpanded, !hiddenByUser,
-              let app = edgeDockApp else { return }
-        guard let anchor = appWindowAnchor(for: app) else {
-            handleMissingDockedAppWindow(excluding: app.processIdentifier)
-            return
-        }
+    private func updateDockHandlePosition(_ anchor: AppWindowAnchor) {
         let side = preferredDockSide(for: anchor)
         configureDockHandle(for: side, anchor: anchor)
         positionDockHandle(for: anchor, side: side)
         store.setEdgeDockSide(side)
         if dockHandleWindow?.isVisible != true { dockHandleWindow?.orderFrontRegardless() }
-    }
-
-    private func handleMissingDockedAppWindow(excluding processID: pid_t) {
-        dockHandleWindow?.orderOut(nil)
-        store.setEdgeDockSide(nil)
-
-        if let appBehind = topmostVisibleApplication(excluding: [processID]) {
-            contextApp = appBehind
-            store.handleActivatedApp(appBehind)
-            applyWindowBehavior(for: appBehind)
-        } else {
-            showExplicitNoteWithoutAppWindow()
-        }
     }
 
     private func topmostVisibleApplication(excluding processIDs: Set<pid_t>) -> NSRunningApplication? {
@@ -483,12 +455,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return app
         }
         return nil
-    }
-
-    private func showExplicitNoteWithoutAppWindow() {
-        applyWindowBehavior(for: nil)
-        guard !hiddenByUser else { return }
-        window.orderFrontRegardless()
     }
 
     private func preferredDockSide(for anchor: AppWindowAnchor) -> EdgeDockSide {
@@ -744,13 +710,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         window.isVisible || dockHandleWindow?.isVisible == true
     }
 
-    @discardableResult
-    private func showNote() -> Bool {
-        refreshFullscreenVisibility()
-        hiddenByUser = false
-        guard windowPolicy?.hidesInFullscreen == false else { return false }
+    private func showNote() {
+        synchronizeAppContext(force: true, reveal: true)
         revealNoteWithCurrentPolicy()
-        return true
     }
 
     private func revealNoteWithCurrentPolicy() {
@@ -853,14 +815,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     private func deliverDailyReminderIfDue() {
         guard store.dailyReminderIsDue() else { return }
-        refreshFullscreenVisibility()
+        synchronizeAppContext(force: true)
         _ = presentDailyReminderIfDue()
     }
 
     private func presentDailyReminderIfDue() -> Bool {
         dailyReminderDeferred = false
         guard store.dailyReminderIsDue() else { return false }
-        guard windowPolicy?.hidesInFullscreen == false else {
+        guard windowPolicy?.isHidden == false, !temporarilyRevealed else {
             dailyReminderDeferred = true
             return false
         }
@@ -883,14 +845,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if windowPolicy?.hidesInFullscreen == true || !window.isVisible { showNote() }
+        if !window.isVisible { showNote() }
         return true
     }
 
     @objc private func quit(_ sender: Any?) { NSApp.terminate(nil) }
 
     @objc private func showSettings(_ sender: Any?) {
-        guard showNote() else { return }
+        showNote()
         store.showingSettings = true
         window.makeKeyAndOrderFront(nil)
     }

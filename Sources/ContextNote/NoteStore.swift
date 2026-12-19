@@ -94,11 +94,22 @@ struct AppRule: Identifiable, Codable {
     var bundleIdentifier: String
     var appName: String
     var appPath: String
-    var profileID: UUID
+    var profileID: UUID?
     var enabled: Bool
     // Optional so rules saved by the previous build still decode as manual rules.
     var source: RuleSource?
-    var showInFullscreen: Bool? = nil
+    var normalMode: NoteDisplayMode?
+    var fullscreenMode: FullscreenDisplayMode?
+    // Legacy rules stored only the per-App full-screen permission.
+    var showInFullscreen: Bool?
+
+    mutating func migrateFullscreen(docking: Bool) {
+        guard let showInFullscreen else { return }
+        if fullscreenMode == nil {
+            fullscreenMode = showInFullscreen ? (docking ? .docked : .visible) : .hidden
+        }
+        self.showInFullscreen = nil
+    }
 }
 
 enum RuleSource: String, Codable { case manual, suggested }
@@ -119,10 +130,12 @@ private struct NoteBackup: Codable {
 }
 
 private struct BackupPreferences: Codable {
-    var alwaysOnTop: Bool
+    var displaySettings: DisplaySettings?
+    var defaultProfileID: UUID?
+    var alwaysOnTop: Bool?
     var showOnAllSpaces: Bool
     var showStatusItem: Bool
-    var defaultShowInFullscreen: Bool
+    var defaultShowInFullscreen: Bool?
     var suggestionsEnabled: Bool
     var completionBehavior: String
     var ignoredSuggestionIDs: [String]
@@ -141,6 +154,8 @@ enum EdgeDockSide {
 final class NoteStore: ObservableObject {
     private enum Keys {
         static let alwaysOnTop = "alwaysOnTop"
+        static let displaySettings = "displaySettings"
+        static let defaultProfileID = "defaultProfileID"
         static let showOnAllSpaces = "showOnAllSpaces"
         static let dockAssociatedApps = "dockAssociatedApps"
         static let showStatusItem = "showStatusItem"
@@ -173,19 +188,21 @@ final class NoteStore: ObservableObject {
     var performTransientTaskUndo: (() -> Bool)?
     @Published var isHovering = false
     @Published var showingAppearance = false
-    @Published var showingSettings = false
+    @Published var expandedRuleID: UUID?
+    @Published var showingSettings = false {
+        didSet {
+            if oldValue && !showingSettings {
+                expandedRuleID = nil
+                Task { @MainActor [weak self] in self?.windowBehaviorChanged?() }
+            }
+        }
+    }
     @Published private(set) var edgeDockSide: EdgeDockSide?
     @Published private(set) var backgroundRenderingSuspended = false
     @Published private(set) var backgroundRenderRevision = 0
-    @Published var alwaysOnTop: Bool {
+    @Published var displaySettings: DisplaySettings {
         didSet {
-            defaults.set(alwaysOnTop, forKey: Keys.alwaysOnTop)
-            windowBehaviorChanged?()
-        }
-    }
-    @Published var dockAssociatedApps: Bool {
-        didSet {
-            defaults.set(dockAssociatedApps, forKey: Keys.dockAssociatedApps)
+            persistDisplaySettings()
             windowBehaviorChanged?()
         }
     }
@@ -227,12 +244,6 @@ final class NoteStore: ObservableObject {
     @Published private(set) var launchAtLoginMessage: String?
     @Published var dailyReminderFallbackMessage: String?
     @Published private(set) var dailyReminderLauncherMessage: String?
-    @Published var defaultShowInFullscreen: Bool {
-        didSet {
-            defaults.set(defaultShowInFullscreen, forKey: Keys.defaultShowInFullscreen)
-            windowBehaviorChanged?()
-        }
-    }
     @Published var newProfileName = ""
     @Published var suggestion: AppSuggestion?
     @Published var suggestionsEnabled: Bool {
@@ -258,7 +269,9 @@ final class NoteStore: ObservableObject {
     private var textPersistenceTask: Task<Void, Never>?
     private var updatingLaunchAtLogin = false
 
-    var defaultProfileID: UUID { profiles[0].id }
+    @Published private(set) var defaultProfileID: UUID {
+        didSet { defaults.set(defaultProfileID.uuidString, forKey: Keys.defaultProfileID) }
+    }
     var activeProfile: NoteProfile { profiles.first { $0.id == activeProfileID } ?? profiles[0] }
     var text: String { activeProfile.text }
     var completedLineIndexes: Set<Int> { Set(activeProfile.completedLineIndexes ?? []) }
@@ -326,8 +339,22 @@ final class NoteStore: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        alwaysOnTop = defaults.object(forKey: Keys.alwaysOnTop) as? Bool ?? true
-        dockAssociatedApps = defaults.object(forKey: Keys.dockAssociatedApps) as? Bool ?? true
+        let oldDocking = defaults.object(forKey: Keys.dockAssociatedApps) as? Bool ?? true
+        let savedDisplay = defaults.data(forKey: Keys.displaySettings).flatMap {
+            try? JSONDecoder().decode(DisplaySettings.self, from: $0)
+        }
+        let hasOldSettings = [Keys.profiles, Keys.profilesBackup, Keys.legacyText, Keys.appRules,
+                              Keys.alwaysOnTop, Keys.dockAssociatedApps, Keys.defaultShowInFullscreen]
+            .contains { defaults.object(forKey: $0) != nil }
+        if let savedDisplay {
+            displaySettings = savedDisplay
+        } else if hasOldSettings {
+            displaySettings = .legacy(pinned: defaults.object(forKey: Keys.alwaysOnTop) as? Bool ?? true,
+                                      docked: oldDocking,
+                                      showInFullscreen: defaults.object(forKey: Keys.defaultShowInFullscreen) as? Bool ?? true)
+        } else {
+            displaySettings = DisplaySettings()
+        }
         showOnAllSpaces = defaults.object(forKey: Keys.showOnAllSpaces) as? Bool ?? true
         showStatusItem = defaults.object(forKey: Keys.showStatusItem) as? Bool ?? true
         let loginStatus = SMAppService.mainApp.status
@@ -337,7 +364,6 @@ final class NoteStore: ObservableObject {
         let savedReminderMinute = defaults.object(forKey: Keys.dailyReminderMinuteOfDay) as? Int ?? 9 * 60
         dailyReminderMinuteOfDay = min(max(savedReminderMinute, 0), 23 * 60 + 59)
         completionBehavior = CompletionBehavior(rawValue: defaults.string(forKey: Keys.completionBehavior) ?? "") ?? .strikethrough
-        defaultShowInFullscreen = defaults.object(forKey: Keys.defaultShowInFullscreen) as? Bool ?? true
         suggestionsEnabled = defaults.object(forKey: Keys.suggestionsEnabled) as? Bool ?? true
         ignoredSuggestionIDs = Set(defaults.stringArray(forKey: Keys.ignoredSuggestionIDs) ?? [])
         let loadedProfiles: [NoteProfile]
@@ -357,17 +383,29 @@ final class NoteStore: ObservableObject {
         }
         profiles = loadedProfiles
         let profileIDs = Set(loadedProfiles.map(\.id))
+        let savedDefault = defaults.string(forKey: Keys.defaultProfileID).flatMap(UUID.init(uuidString:))
+        let defaultID = savedDefault.flatMap { profileIDs.contains($0) ? $0 : nil } ?? loadedProfiles[0].id
+        defaultProfileID = defaultID
+        var loadedRules: [AppRule]
         if let data = defaults.data(forKey: Keys.appRules),
            let saved = Self.decodeRules(from: data, validProfileIDs: profileIDs) {
-            rules = saved
+            loadedRules = saved
         } else if let backupData = defaults.data(forKey: Keys.appRulesBackup),
                   let saved = Self.decodeRules(from: backupData, validProfileIDs: profileIDs) {
-            rules = saved
+            loadedRules = saved
             defaults.set(backupData, forKey: Keys.appRules)
         } else {
-            rules = []
+            loadedRules = []
         }
-        activeProfileID = loadedProfiles[0].id
+        let needsMigration = loadedRules.contains { $0.showInFullscreen != nil }
+        for index in loadedRules.indices {
+            loadedRules[index].migrateFullscreen(docking: oldDocking)
+        }
+        rules = loadedRules
+        activeProfileID = defaultID
+        if defaults.data(forKey: Keys.profiles) == nil { persistProfiles() }
+        if savedDisplay == nil { persistDisplaySettings() }
+        if needsMigration { persistRules() }
         if dailyReminderEnabled && !launchAtLogin {
             launchAtLogin = true
         }
@@ -717,6 +755,14 @@ final class NoteStore: ObservableObject {
         switchProfile(to: id)
     }
 
+    func setDefaultProfile(_ id: UUID) {
+        guard id != defaultProfileID, profiles.contains(where: { $0.id == id }) else { return }
+        defaultProfileID = id
+        if enabledRule(for: lastActivatedBundleID)?.profileID == nil {
+            switchProfile(to: id)
+        }
+    }
+
     func canDeleteProfile(_ id: UUID) -> Bool {
         id != defaultProfileID && !rules.contains(where: { $0.profileID == id })
     }
@@ -786,71 +832,50 @@ final class NoteStore: ObservableObject {
         profiles[index].name = name
     }
 
-    func addAppRule() {
+    func addAppRule() -> UUID? {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [.application]
         panel.allowsMultipleSelection = false
-        panel.message = "选择要关联便签的 App"
+        panel.message = "选择要设置显示规则的 App"
         guard runSystemModal({ panel.runModal() }) == .OK, let url = panel.url,
-              let bundleID = Bundle(url: url)?.bundleIdentifier else { return }
+              let bundleID = Bundle(url: url)?.bundleIdentifier else { return nil }
         let name = FileManager.default.displayName(atPath: url.path)
             .replacingOccurrences(of: ".app", with: "")
-        if let index = rules.firstIndex(where: { $0.bundleIdentifier == bundleID }) {
-            rules[index].profileID = activeProfileID
-            rules[index].enabled = true
-            rules[index].appPath = url.path
-            rules[index].appName = name
-            rules[index].source = .manual
+        var rule = rules.first { $0.bundleIdentifier == bundleID } ??
+            AppRule(id: UUID(), bundleIdentifier: bundleID, appName: name,
+                    appPath: url.path, profileID: nil, enabled: true, source: .manual)
+        rule.appName = name
+        rule.appPath = url.path
+        if let index = rules.firstIndex(where: { $0.id == rule.id }) {
+            rules[index] = rule
         } else {
-            rules.append(AppRule(id: UUID(), bundleIdentifier: bundleID, appName: name,
-                                 appPath: url.path, profileID: activeProfileID, enabled: true, source: .manual))
+            rules.append(rule)
         }
-        suggestionTask?.cancel()
-        suggestion = nil
-        refreshForFrontmostApp()
-        windowBehaviorChanged?()
+        if suggestion?.bundleIdentifier == bundleID { suggestion = nil }
+        return rule.id
     }
 
-    func setRuleProfile(_ id: UUID, profileID: UUID) {
-        guard let index = rules.firstIndex(where: { $0.id == id }),
-              profiles.contains(where: { $0.id == profileID }) else { return }
-        rules[index].profileID = profileID
-        rules[index].source = .manual
-        refreshForFrontmostApp()
-    }
-
-    func setRuleEnabled(_ id: UUID, enabled: Bool) {
+    func updateRule(_ id: UUID, change: (inout AppRule) -> Void) {
         guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
-        rules[index].enabled = enabled
-        rules[index].source = .manual
-        refreshForFrontmostApp()
-        windowBehaviorChanged?()
-    }
-
-    func setRuleShowInFullscreen(_ id: UUID, show: Bool) {
-        guard let index = rules.firstIndex(where: { $0.id == id }) else { return }
-        rules[index].showInFullscreen = show
-        rules[index].source = .manual
-        windowBehaviorChanged?()
-    }
-
-    func showInFullscreen(for bundleID: String?) -> Bool {
-        guard let bundleID,
-              let rule = rules.first(where: { rule in
-                  rule.enabled && rule.bundleIdentifier == bundleID &&
-                  profiles.contains(where: { $0.id == rule.profileID })
-              }) else {
-            return defaultShowInFullscreen
+        var rule = rules[index]
+        let oldProfile = rule.enabled ? rule.profileID : nil
+        change(&rule)
+        if let id = rule.profileID, !profiles.contains(where: { $0.id == id }) { return }
+        rule.source = .manual
+        rules[index] = rule
+        if lastActivatedBundleID == rule.bundleIdentifier {
+            let newProfile = rule.enabled ? rule.profileID : nil
+            if oldProfile != newProfile { switchProfile(to: newProfile ?? defaultProfileID) }
+            windowBehaviorChanged?()
         }
-        return rule.showInFullscreen ?? true
     }
 
-    func hasEnabledAssociation(for bundleID: String?) -> Bool {
-        guard let bundleID else { return false }
-        return rules.contains { rule in
-            rule.enabled && rule.bundleIdentifier == bundleID &&
-                profiles.contains(where: { $0.id == rule.profileID })
-        }
+    private func enabledRule(for bundleID: String?) -> AppRule? {
+        rules.first { $0.enabled && $0.bundleIdentifier == bundleID }
+    }
+
+    func displayModes(for bundleID: String?) -> DisplayModes {
+        displaySettings.modes(for: enabledRule(for: bundleID))
     }
 
     func setEdgeDockSide(_ side: EdgeDockSide?) {
@@ -864,23 +889,24 @@ final class NoteStore: ObservableObject {
     }
 
     func deleteRule(_ id: UUID) {
+        guard let rule = rules.first(where: { $0.id == id }) else { return }
         rules.removeAll { $0.id == id }
-        refreshForFrontmostApp()
-        windowBehaviorChanged?()
+        if rule.bundleIdentifier == lastActivatedBundleID {
+            if rule.enabled && rule.profileID != nil { switchProfile(to: defaultProfileID) }
+            windowBehaviorChanged?()
+        }
     }
 
     func handleActivatedApp(_ app: NSRunningApplication?) {
-        guard let bundleID = app?.bundleIdentifier,
-              bundleID != Bundle.main.bundleIdentifier else { return }
+        let bundleID = app?.bundleIdentifier
+        if let bundleID, bundleID == Bundle.main.bundleIdentifier { return }
         lastActivatedBundleID = bundleID
         suggestionTask?.cancel()
         suggestion = nil
+        let targetID = enabledRule(for: bundleID)?.profileID ?? defaultProfileID
+        if targetID != activeProfileID { switchProfile(to: targetID) }
+        guard let bundleID else { return }
         let existingRule = rules.first { $0.bundleIdentifier == bundleID }
-        let match = rules.first { rule in
-            rule.enabled && rule.bundleIdentifier == bundleID &&
-            profiles.contains(where: { $0.id == rule.profileID })
-        }
-        switchProfile(to: match?.profileID ?? defaultProfileID)
         guard existingRule == nil, suggestionsEnabled,
               bundleID != "com.apple.finder",
               !ignoredSuggestionIDs.contains(bundleID),
@@ -926,7 +952,11 @@ final class NoteStore: ObservableObject {
         suggestion = nil
     }
 
-    func refreshForFrontmostApp() { handleActivatedApp(NSWorkspace.shared.frontmostApplication) }
+    private func persistDisplaySettings() {
+        if let data = try? JSONEncoder().encode(displaySettings) {
+            defaults.set(data, forKey: Keys.displaySettings)
+        }
+    }
 
     func save(frame: NSRect) { defaults.set(NSStringFromRect(frame), forKey: Keys.windowFrame) }
 
@@ -959,20 +989,19 @@ final class NoteStore: ObservableObject {
 
         do {
             let preferences = BackupPreferences(
-                alwaysOnTop: alwaysOnTop,
+                displaySettings: displaySettings,
+                defaultProfileID: defaultProfileID,
                 showOnAllSpaces: showOnAllSpaces,
                 showStatusItem: showStatusItem,
-                defaultShowInFullscreen: defaultShowInFullscreen,
                 suggestionsEnabled: suggestionsEnabled,
                 completionBehavior: completionBehavior.rawValue,
                 ignoredSuggestionIDs: Array(ignoredSuggestionIDs),
                 windowFrame: panelWindow.map { NSStringFromRect($0.frame) }
                     ?? defaults.string(forKey: Keys.windowFrame),
                 dailyReminderEnabled: dailyReminderEnabled,
-                dailyReminderMinuteOfDay: dailyReminderMinuteOfDay,
-                dockAssociatedApps: dockAssociatedApps
+                dailyReminderMinuteOfDay: dailyReminderMinuteOfDay
             )
-            let backup = NoteBackup(formatVersion: 1, exportedAt: Date(),
+            let backup = NoteBackup(formatVersion: 2, exportedAt: Date(),
                                     profiles: profiles, rules: rules,
                                     preferences: preferences)
             let encoder = JSONEncoder()
@@ -999,15 +1028,12 @@ final class NoteStore: ObservableObject {
         }
 
         let profileIDs = Set(backup.profiles.map(\.id))
-        let ruleIDs = Set(backup.rules.map(\.id))
-        let bundleIDs = Set(backup.rules.map(\.bundleIdentifier))
-        guard backup.formatVersion == 1, !backup.profiles.isEmpty,
+        guard (1...2).contains(backup.formatVersion), !backup.profiles.isEmpty,
               profileIDs.count == backup.profiles.count,
-              ruleIDs.count == backup.rules.count,
-              bundleIDs.count == backup.rules.count,
-              backup.rules.allSatisfy({
-                  !$0.bundleIdentifier.isEmpty && profileIDs.contains($0.profileID)
-              }) else {
+              backup.preferences?.defaultProfileID.map(profileIDs.contains) ?? true,
+              backup.formatVersion == 1 || backup.preferences?.displaySettings != nil,
+              backup.formatVersion == 2 || backup.rules.allSatisfy({ $0.profileID != nil }),
+              Self.validRules(backup.rules, profileIDs: profileIDs) else {
             showBackupAlert(title: "无法读取备份", message: "备份内容不完整或版本不受支持。")
             return
         }
@@ -1025,17 +1051,22 @@ final class NoteStore: ObservableObject {
         suggestionTask?.cancel()
         suggestion = nil
         imageCache.removeAll()
-        activeProfileID = backup.profiles[0].id
+        defaultProfileID = backup.preferences?.defaultProfileID ?? backup.profiles[0].id
+        activeProfileID = defaultProfileID
         profiles = backup.profiles
-        rules = backup.rules
+        let oldDocking = backup.preferences?.dockAssociatedApps ?? true
+        rules = backup.rules.map { saved in
+            var rule = saved
+            rule.migrateFullscreen(docking: oldDocking)
+            return rule
+        }
+        activeProfileID = enabledRule(for: lastActivatedBundleID)?.profileID ?? defaultProfileID
         if let preferences = backup.preferences {
-            alwaysOnTop = preferences.alwaysOnTop
-            if let dockAssociatedApps = preferences.dockAssociatedApps {
-                self.dockAssociatedApps = dockAssociatedApps
-            }
+            displaySettings = preferences.displaySettings ??
+                .legacy(pinned: preferences.alwaysOnTop ?? true, docked: oldDocking,
+                        showInFullscreen: preferences.defaultShowInFullscreen ?? true)
             showOnAllSpaces = preferences.showOnAllSpaces
             showStatusItem = preferences.showStatusItem
-            defaultShowInFullscreen = preferences.defaultShowInFullscreen
             suggestionsEnabled = preferences.suggestionsEnabled
             completionBehavior = CompletionBehavior(rawValue: preferences.completionBehavior)
                 ?? .strikethrough
@@ -1074,11 +1105,15 @@ final class NoteStore: ObservableObject {
     private static func decodeRules(from data: Data,
                                     validProfileIDs: Set<UUID>) -> [AppRule]? {
         guard let rules = try? JSONDecoder().decode([AppRule].self, from: data),
-              Set(rules.map(\.id)).count == rules.count,
-              Set(rules.map(\.bundleIdentifier)).count == rules.count,
-              rules.allSatisfy({ !$0.bundleIdentifier.isEmpty && validProfileIDs.contains($0.profileID) })
+              validRules(rules, profileIDs: validProfileIDs)
         else { return nil }
         return rules
+    }
+
+    private static func validRules(_ rules: [AppRule], profileIDs: Set<UUID>) -> Bool {
+        Set(rules.map(\.id)).count == rules.count &&
+        Set(rules.map(\.bundleIdentifier)).count == rules.count &&
+        rules.allSatisfy { !$0.bundleIdentifier.isEmpty && ($0.profileID.map(profileIDs.contains) ?? true) }
     }
 
     private static func makeEmptyProfile(named name: String) -> NoteProfile {
