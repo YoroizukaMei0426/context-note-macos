@@ -1,0 +1,53 @@
+name: Publish ContextNote v1.1.0
+
+on:
+  push:
+    tags: ['v1.1.0']
+
+permissions: {}
+
+jobs:
+  release:
+    if: github.repository == 'YoroizukaMei0426/context-note-macos'
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build and package the tagged version
+        run: |
+          ./scripts/build-app.sh
+          ./scripts/package-release.sh
+
+      - name: Verify the download
+        working-directory: outputs
+        run: |
+          set -euo pipefail
+          archive="ContextNote-${GITHUB_REF_NAME#v}-macOS.zip"
+          shasum -a 256 -c "$archive.sha256"
+          ditto -x -k "$archive" "$RUNNER_TEMP/verified"
+          app="$RUNNER_TEMP/verified/ContextNote.app"
+          plist="$app/Contents/Info.plist"
+          test "v$(plutil -extract CFBundleShortVersionString raw "$plist")" = "$GITHUB_REF_NAME"
+          test "$(plutil -extract CFBundleVersion raw "$plist")" = 5
+          test "$(plutil -extract CFBundleIdentifier raw "$plist")" = local.contextnote.mvp
+          codesign --verify --deep --strict "$app"
+          codesign --verify --strict "$app/Contents/Helpers/ContextNoteReminderAgent"
+          lipo "$app/Contents/MacOS/ContextNote" -verify_arch arm64
+          lipo "$app/Contents/Helpers/ContextNoteReminderAgent" -verify_arch arm64
+
+      - name: Publish the ZIP and checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          archive="outputs/ContextNote-${GITHUB_REF_NAME#v}-macOS.zip"
+          sed '1,/^## /d' CHANGELOG.md > "$RUNNER_TEMP/notes.md"
+          test -s "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" "$archive" "$archive.sha256" \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "ContextNote $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
