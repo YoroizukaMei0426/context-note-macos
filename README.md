@@ -1,5 +1,9 @@
 # 情境便签 · MVP、第二阶段与全屏空间支持
 
+[![在 VS Code 与浏览器之间切换便签，全屏时从边缘展开并划掉已完成的任务](docs/ContextNote-Flow.webp)](https://github.com/YoroizukaMei0426/context-note-macos/raw/refs/heads/main/docs/ContextNote-Flow.mp4)
+
+[下载高清演示（MP4，18 秒，1080p，60 帧/秒）](https://github.com/YoroizukaMei0426/context-note-macos/raw/refs/heads/main/docs/ContextNote-Flow.mp4) · 便签界面来自 macOS 版，桌面与操作为模拟动画。
+
 原生 macOS SwiftUI + AppKit 单窗口便签。包含透明无标题栏浮动窗口、便签拖动、窗口缩放及位置尺寸保存、多行文字编辑及自动保存、背景图片与透明度、原生毛玻璃。第二阶段现已加入多个便签 Profile、手动 App 关联、前台 App 驱动的单窗口内容切换，以及轻量的关联建议。
 
 ## 构建与运行
